@@ -1,0 +1,42 @@
+owner:
+  name: "andrii.tsyhanok"
+  github: "ra5ta"
+  credit: "Ported to the M-Vave SMK-37 by andrii.tsyhanok (ra5ta)."
+delivery:
+  mode: upstream_pr
+  branch: smk37
+  board_flag: BOARD_SMK37
+  models: [pro, elite, mke]
+identity:
+  name: "CoralFlower"
+  package_stem: "coralflower-smk37"
+  keep_logo: true
+  keep_boot_screen: true
+  keep_ui: true
+  data_family: "CORALFL"
+  accept_untagged: false
+controls:
+  keys:
+    middle_27: fm1_keys
+    outer_10: extend_range
+    velocity: factory_curves
+  pads:
+    mode: white_keys_16
+    velocity: true
+    colours: screen_palette
+    grid_order: reading_order
+  faders:
+    banks: [part_levels, fx_mix]
+    soft_takeover: true
+  wheels:
+    pitch: pitch_bend
+    mod: vibrato_and_cc1
+  knobs:
+    layout: fm1_left_4_right_4
+    screen_labels: K5_K8
+  buttons:
+    extra_4:
+      knob_bank: global_toggle
+      fader_bank: cycle_fader_bank
+      left: select_prev
+      right: select_next

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 ChoralRoot FM-1 contributors (a fork of Felucca)
+# Ported to the M-Vave SMK-37 by andrii.tsyhanok (ra5ta).
 """Test packages for the boot stub (docs/BOOT-SAFETY.md "As built": the device test plan and the host tests), made
 from a build's outputs:
 
@@ -38,12 +39,15 @@ def bad_marker(body):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=("bad-marker", "other-body", "old-stub", "no-stub", "no-stub-other"))
-    ap.add_argument("--app", type=Path, default=SRC / "build" / "choralroot.bin")
+    ap.add_argument("--app", type=Path, default=SRC / "build" / "coralflower.bin")
     ap.add_argument("--ota", type=Path, default=SRC / "build" / "loader" / "ota.bin")
     ap.add_argument("-o", "--out", type=Path)
-    ap.add_argument("--product", default="FM-1_920")
+    ap.add_argument("--product", help="the identity (default: FM-1_930; --board smk37: SMK-37 Pro_930)")
+    ap.add_argument("--board", choices=sorted(P.BOARDS), default="fm1", help="the flash layout (fm1pkg_make --board)")
     ap.add_argument("--sdk", type=Path, help="JieLi AC79 SDK checkout (default: $AC79_SDK, else tools/sdk)")
     a = ap.parse_args()
+    P.set_board(a.board)
+    a.product = a.product or P.BOARDS[a.board][1] + "_930"
     P.SDK = a.sdk or (None if P.os.environ.get("AC79_SDK") else SRC / "tools" / "sdk")
     app, ota = a.app.read_bytes(), a.ota.read_bytes()
     if not P.has_stub(app):

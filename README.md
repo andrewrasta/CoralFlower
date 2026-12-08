@@ -78,7 +78,9 @@ your own risk.
   records audio. The tests use it.
 - **The firmware package.** `./build.sh --release X.Y` needs the toolchain from JieLi, the maker of the FM-1's chip.
   The toolchain runs on Linux x86-64 only, and `tools/get_toolchain.sh` fetches it. On GitHub, the release workflow
-  (`.github/workflows/release.yml`) builds the package for you.
+  (`.github/workflows/release.yml`) builds the package for you. For **M-VAVE SMK-37 Pro / Elite** and **Cuvave MKE-P37**
+  builds (`./build.sh smk37 all`), see [SMK37.md](SMK37.md) and [BUILDING.md](BUILDING.md) (ported to the M-Vave SMK-37
+  by andrii.tsyhanok (`ra5ta`)).
 
 ## Credits and licence
 

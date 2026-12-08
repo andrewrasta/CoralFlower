@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
- * Copyright (C) 2026 ChoralRoot FM-1 contributors (a fork of Felucca); CoralFlower contributors */
+ * Copyright (C) 2026 ChoralRoot FM-1 contributors (a fork of Felucca); CoralFlower contributors
+ * Ported to the M-Vave SMK-37 by andrii.tsyhanok (ra5ta). */
 /* CoralFlower: the names main.c (kept as Felucca / ChoralRoot left it) and the kept files call of the dropped UI,
  * with CoralFlower's meaning (after ChoralRoot's cr_shim.c). Device unit only (coralflower.c); the emulator calls
  * cf_ui_* itself (tools/emu/emu_fw.c).
@@ -41,11 +42,15 @@ static void persist_boot(void)
 #if FELUCCA_FLASH && !defined(CF_EMU)
     uint32_t f = irq_save();
     CR_STAGE(BS_FLASH);
-    flash_ok = FL_FAR(fl_jedec_ram)() == 0x856014u;       /* the expected 1 MiB part, else stay RAM-only */
+    flash_ok = FL_JEDEC_OK(FL_FAR(fl_jedec_ram)());        /* the expected 1 MiB part, else stay RAM-only */
     irq_restore(f);
     if (!flash_ok)
         return;
     fl_plain_window_init();
+#if BOARD_SMK37
+    if (!cr_safe)
+        st_owner_check();
+#endif
     cr_bank_boot();                                        /* the 32 user sounds (upreset.c) and the FM6 bank */
 #endif
 }

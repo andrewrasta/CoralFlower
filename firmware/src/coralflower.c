@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 CoralFlower contributors; ChoralRoot FM-1 contributors; Felucca by Leo Kuroshita, Hügelton
- * Instruments */
+ * Instruments
+ * Ported to the M-Vave SMK-37 by andrii.tsyhanok (ra5ta). */
 /* CORALFLOWER: one compilation unit (the HAL is header-only), after ChoralRoot's choralroot.c: Felucca's platform and
  * sound engines, ChoralRoot's FX, sound pools and MIDI-in logic, and CoralFlower's own instrument: the chord model
  * (cf_theory.c, cf_chord.c), the player (cf_play.c, cf_out.c), the plant (flora/), the screens (cf_fb.c, cf_draw.c,
@@ -81,7 +82,12 @@ static void cf_boot_note(void);            /* (cf_fx.c) */
 #define FELUCCA_ICONS 0
 #define FELUCCA_KEYCAPS 0
 #ifndef FELUCCA_ID
+#if BOARD_SMK37
+#include "fm1_cc.h"
+#define FELUCCA_ID SMK_MODEL "_930"
+#else
 #define FELUCCA_ID "FM-1_930"    /* package identity (build.py: the .fwsc marker string) */
+#endif
 #endif
 #ifndef FELUCCA_VERSION
 #define FELUCCA_VERSION "CoralFlower 0.1"
@@ -102,10 +108,16 @@ static void cf_boot_note(void);            /* (cf_fx.c) */
 #include "fm1_sys.h"
 #include "fm1_irq.h"
 #include "fm1_guard.h"
+#if BOARD_SMK37
+#include "smk_input.h"
+#else
 #include "fm1_input.h"
+#endif
 #include "fm1_timer.h"
 #include "fm1_audio.h"
+#if !BOARD_SMK37
 #include "fm1_adc.h"
+#endif
 #include "fm1_lcd_hw.h"
 #if CR_CPU1
 #include "fm1_cpu1.h"

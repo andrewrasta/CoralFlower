@@ -1175,6 +1175,10 @@ static void ui_note_key_aged(int key, int down, int age_ms)   /* age_ms: -1 the 
                                                   * the frame let it through. The owner, 2026-10-20: a take from HOME
                                                   * "квантизируется не супер по таймингу") */
         uint32_t age = !down ? 0u : age_ms >= 0 ? (uint32_t)age_ms : (fm1_ticks() - CF_KEY_T0(key % 27)) / FM1_TICKS_PER_US / 1000u;
+#if BOARD_SMK37
+        if (down && age_ms < 0 && fm1_in.key_vel[SMK_KEY_F3 + (uint32_t)(key % 27)])
+            cfp_cfg.vel = fm1_in.key_vel[SMK_KEY_F3 + (uint32_t)(key % 27)];
+#endif
         cf_post(CFE_KEY, (uint32_t)key, age <= 250u ? age : 0u, down);   /* (longer: stale, none) */
     }
 }
@@ -1258,8 +1262,39 @@ static void cf_ui_pump(void)
     }
     cu.pkeys = now;
     cf_xq_drain();
+#if BOARD_SMK37
+    {
+        int32_t ev;
+        while ((ev = smk_extkey_take()) >= 0) {
+            uint32_t ek = (uint32_t)ev >> 8, vel = (uint32_t)ev & 0xFFu;
+            if (vel)
+                cfp_cfg.vel = (uint8_t)vel;
+            if (!sq_frame_trk(SQ_DRUMS))
+                cf_post(CFE_ROOT, 48u + ek, 0, vel != 0u);
+            cu.idle_ms = 0;
+        }
+    }
+#endif
     cu.keys = cu.pkeys | cu.xkeys;
 }
+
+#if BOARD_SMK37
+static int16_t cr_smk_bend;
+static uint8_t cr_smk_modw, smk_fbank, smk_fbank_new = 1;
+
+static void cf_smk_button(uint32_t id)
+{
+    if (id == SMK_BTN_KNOB_BANK) {
+        ui_open(SCR_GLO);
+    } else if (id == SMK_BTN_FADER_BANK) {
+        smk_fbank ^= 1u;
+        smk_fbank_new = 1;
+        cf_message(smk_fbank ? "Faders: Filter / Cho / Dly / Rev" : "Faders: Chords / Bass / Layer / Drums");
+    } else if (id == SMK_BTN_LEFT || id == SMK_BTN_RIGHT) {
+        ui_select(id == SMK_BTN_RIGHT ? 1 : -1);
+    }
+}
+#endif
 
 static void cf_ui_input(void)
 {
@@ -1280,11 +1315,19 @@ static void cf_ui_input(void)
     sq_oct_poll();
     sq_edit_poll();
     sq_save_poll();
+#if BOARD_SMK37
+    for (i = 0; i < PANEL_NBTN; i++)
+#else
     for (i = 0; i < 14u; i++)
+#endif
         if ((pr >> i) & 1u) {
             uint32_t b = panel_btn_of(i);
             if (b < NB)
                 ui_button(b);
+#if BOARD_SMK37
+            else
+                cf_smk_button(i);
+#endif
             cu.idle_ms = 0;
         }
     if ((d = panel_enc(EN_SELECT)) != 0)
@@ -1367,6 +1410,14 @@ static void ui_keycap(int key, cf_keycap_t *o)
 }
 
 /* ----------------------------------------------------------- the lights --- */
+#if BOARD_SMK37
+static void cf_led_init(void) {}
+static void cf_led(uint8_t *m, uint32_t id, int on)
+{
+    if (on && id < 48u)
+        m[id >> 3] |= (uint8_t)(1u << (id & 7u));
+}
+#else
 static uint8_t cu_led_pos[41];
 static void cf_led_init(void)
 {
@@ -1385,6 +1436,7 @@ static void cf_led(uint8_t *m, uint32_t id, int on)
     if (q != 0xFF && on)
         m[q >> 3] |= (uint8_t)(1u << (q & 7u));
 }
+#endif
 
 /* the sequencer's lights. The buttons say what works here: EDIT blinks on the tracks (open one), SAVE (back) and SEL
  * (clear, when there is something to clear) are up in a track, REC goes dark (it does nothing here), PLAY is up when
@@ -1523,6 +1575,13 @@ static void cf_leds(void)
         cf_led(lit, panel.btn[B_ARP], 1);
     cf_led(cs.chord.octave < 0 ? (cs.chord.octave < -1 ? lit : mid) : faint, panel.btn[B_OCTDN], 1);
     cf_led(cs.chord.octave > 0 ? (cs.chord.octave > 1 ? lit : mid) : faint, panel.btn[B_OCTUP], 1);
+#if BOARD_SMK37
+    for (k = 0; k < SMK_NLED; k++)
+        fm1_led[k] = (uint8_t)(((lit[k >> 3] | mid[k >> 3]) >> (k & 7u)) & 1u);
+    fm1_led[SMK_BTN_FADER_BANK] = smk_fbank != 0;
+    for (k = 0; k < 6u; k++)
+        lit[k] = mid[k] = dim[k] = faint[k] = 0;
+#endif
     /* keys: held lit; the effective chord buttons lit, the others faint; the chord's root mid; the scale dim */
     for (k = 0; k < CF_NKEYS; k++) {
         int idx, role = cf_key_role(cs.chord.algo, (int)k, &idx), id = (int)(14u + k);
@@ -1558,13 +1617,136 @@ static void cf_leds(void)
                 cf_led(dim, (uint32_t)id, 1);
         }
     }
+#if BOARD_SMK37
+    if (!padled_hold_until || (int32_t)(fm1_ms - padled_hold_until) >= 0) {
+        uint32_t c0 = cf_pal[C_ACC(0)], r = (c0 >> 16) & 0xFFu, g = (c0 >> 8) & 0xFFu, b = c0 & 0xFFu;
+        for (k = 0; k < SMK_NPAD; k++) {
+            uint32_t id = 14u + SMK_WHITE_NOTE[k], p = SMK_PAD_OF_WHITE(k), bit = 1u << (id & 7u), idx = id >> 3;
+            uint32_t sh = (lit[idx] & bit) ? 2u : (mid[idx] & bit) ? 3u : (dim[idx] & bit) ? 4u :
+                          (faint[idx] & bit) ? 5u : 8u;
+            padled_set(p, (uint8_t)(r >> sh), (uint8_t)(g >> sh), (uint8_t)(b >> sh));
+        }
+    }
+#else
     for (k = 0; k < FM1_NCOL; k++) {
         fm1_led_faint[k] = faint[k];
         fm1_led_dim[k] = dim[k];
         fm1_led_dim2[k] = mid[k];
         fm1_led[k] = lit[k];
     }
+#endif
 }
+
+#if BOARD_SMK37
+static void cr_smk_wheels(void)
+{
+    static int32_t pmid = -1, pmin, pmax, mmin = -1, mmax;
+    int32_t raw, d, span, bend = 0, mw = 0;
+    if (fm1_in.adc_ok < 48u)
+        return;
+    raw = fm1_in.wheel[0];
+    if (pmid < 0) {
+        pmid = raw;
+        pmin = raw - 180;
+        pmax = raw + 180;
+    }
+    if (raw < pmin)
+        pmin = raw;
+    if (raw > pmax)
+        pmax = raw;
+    d = raw - pmid;
+    if (d > 24 || d < -24) {
+        span = d > 0 ? pmax - pmid - 24 : pmid - pmin - 24;
+        if (span < 60)
+            span = 60;
+        bend = clampi((d > 0 ? d - 24 : d + 24) * 8192 / span, -8192, 8191);
+    }
+    if ((int16_t)bend != cr_smk_bend) {
+        uint32_t u = (uint32_t)(bend + 8192);
+        cr_smk_bend = (int16_t)bend;
+        fm1_irq_off();
+        midi_event(0xE0u, 0, u & 0x7Fu, (u >> 7) & 0x7Fu);
+        midi_event(0xE0u, 1, u & 0x7Fu, (u >> 7) & 0x7Fu);
+        midi_bend_target[2] = midi_bend_target[0];
+        trk[2].bend_raw = (int16_t)bend;
+        cfp_midi(0xE0u, cfp_ch(0), u & 0x7Fu, (u >> 7) & 0x7Fu);
+        cfp_midi(0xE0u, cfp_ch(1), u & 0x7Fu, (u >> 7) & 0x7Fu);
+        fm1_irq_on();
+        cu.idle_ms = 0;
+    }
+    raw = fm1_in.wheel[1];
+    if (mmin < 0) {
+        mmin = raw;
+        mmax = raw + 120;
+    }
+    if (raw < mmin)
+        mmin = raw;
+    if (raw > mmax)
+        mmax = raw;
+    d = raw - mmin;
+    span = mmax - mmin - 18;
+    if (d > 18 && span >= 100)
+        mw = clampi((d - 18) * 127 / span, 0, 127);
+    if ((uint8_t)mw != cr_smk_modw) {
+        cr_smk_modw = (uint8_t)mw;
+        fm1_irq_off();
+        mod_midi(&trk[0], 0xB0u, 1u, (uint32_t)mw);
+        mod_midi(&trk[1], 0xB0u, 1u, (uint32_t)mw);
+        mod_midi(&trk[2], 0xB0u, 1u, (uint32_t)mw);
+        cfp_midi(0xB0u, cfp_ch(0), 1u, (uint32_t)mw);
+        cfp_midi(0xB0u, cfp_ch(1), 1u, (uint32_t)mw);
+        fm1_irq_on();
+        cu.idle_ms = 0;
+    }
+}
+
+static void cr_smk_frame(void)
+{
+    static int16_t prev_f[4] = {-1, -1, -1, -1};
+    static uint8_t picked[4];
+    uint32_t i, chg = 0;
+    smk_pad_grid = (uint8_t)(cu.scr == SCR_SQED && squ.trk == SQ_DRUMS);
+    cr_smk_wheels();
+    if (fm1_in.adc_ok < 48u)
+        return;
+    if (smk_fbank_new) {
+        smk_fbank_new = 0;
+        for (i = 0; i < 4u; i++)
+            picked[i] = 0;
+    }
+    for (i = 0; i < 4u; i++) {
+        int32_t raw = fm1_in.fader[i], prev = prev_f[i];
+        uint8_t *vp = smk_fbank == 0u ? (i == 0u ? &cs.level_chord : i == 1u ? &cs.bass_level :
+                                         i == 2u ? &cs.level_layer : &cs.level_drums) :
+                      (i == 0u ? &cs.fx.v[CFX_FILTER][1] : i == 1u ? &cs.fx.v[CFX_CHORUS][2] :
+                       i == 2u ? &cs.fx.v[CFX_DELAY][2] : &cs.fx.v[CFX_REVERB][2]);
+        int32_t top = smk_fbank == 0u ? 127 : i == 0u ? 99 : 100;
+        int32_t v = raw * top / 127;
+        if (prev < 0) {
+            prev_f[i] = (int16_t)v;
+            continue;
+        }
+        if (v == prev)
+            continue;
+        prev_f[i] = (int16_t)v;
+        if (!picked[i]) {
+            int32_t cur = *vp;
+            if (!((prev <= cur && v >= cur) || (prev >= cur && v <= cur) || (v - cur >= -3 && v - cur <= 3)))
+                continue;
+            picked[i] = 1;
+        }
+        *vp = (uint8_t)clampi(v, 0, top);
+        chg = 1;
+        cu.idle_ms = 0;
+    }
+    if (chg) {
+        if (smk_fbank == 0u)
+            cf_send_config();
+        else
+            cf_fx_apply(&cs.fx);
+    }
+}
+#endif
 
 /* the GLIDE of 0.4.x / 0.5-rc1, one setting for every sound: HOME's chord sound takes it, as an edit of it, the
  * first time it is the one playing (not a pattern's own: 0.5, each sound its own, cf_play.c cfp_glide_g); the setting
