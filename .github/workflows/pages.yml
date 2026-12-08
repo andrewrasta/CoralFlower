@@ -84,9 +84,10 @@ jobs:
           : > build/site/firmware/SHA256SUMS
           while read -r v tag sha; do
             pkg="coralflower-$v.fwsc"
-            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$pkg" --dir build/site/firmware --clobber
-            echo "$sha  build/site/firmware/$pkg" | sha256sum -c -
-            echo "$sha  $pkg" >> build/site/firmware/SHA256SUMS
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$pkg" --dir build/site/firmware --clobber 2>/dev/null; then
+              echo "$sha  build/site/firmware/$pkg" | sha256sum -c -
+              echo "$sha  $pkg" >> build/site/firmware/SHA256SUMS
+            fi
           done < build/list.txt
           cp LICENSE LICENSING.md build/site/firmware/
 
@@ -102,6 +103,7 @@ jobs:
 
   deploy:
     needs: site
+    if: github.repository == 'FicusFicusov/CoralFlower'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
