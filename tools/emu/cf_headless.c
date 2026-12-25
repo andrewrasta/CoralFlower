@@ -6,9 +6,10 @@
  * dump also counts what went out on MIDI since the start (clock, start, stop, note-ons by channel).
  * Script lines ('#' lines are comments): wait MS | key K down|up (K: 0..26 or a note name such as C4; keyq: the same with
  *   no time after it, for keys pressed at once) | clock BPM MS (MIDI clock in) | midi start|continue|stop | mnote NOTE VEL
- *   (an outside keyboard's note, channel 1; VEL 0 lets it go) | btn NAME (a tap: FX SEL
+ *   [CH] (an outside keyboard's note, on channel CH, 1 if none; VEL 0 lets it go) | btn NAME (a tap: FX SEL
  * ENV LFO EDIT GLO HOME SAVE ARP SEQ PLAY REC OCT- OCT+) | hold NAME down|up | turn ROLE N (SELECT ALGORITHM PRESETS
  * K1..K4 MASTER) | shot NAME (OUTDIR/NAME.ppm) | dump (the firmware's state) | wav on|off (OUTDIR/out.wav)
+ * With CF_BLE_UI_HEADLESS=1 only: ble mac|long|unknown selects the explicit BLE UI test fixture.
  * CF_BOOT_MS (default 1600): how long it runs before the script; a small one lets shots catch the intro.
  * CF_FLASH=PATH: the flash image read before the boot and written after the script (a file that is not there yet:
  * a fresh flash), so a second run sees what the first one saved.
@@ -20,6 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef CF_BLE_UI_HEADLESS
+extern void web_ble_fixture(const char *state);
+#endif
 extern void web_boot(void);
 extern void web_step(uint32_t n);
 extern void web_perf_reset(void);
@@ -37,6 +41,7 @@ extern float *web_out_r(void);
 extern uint8_t *web_flash_stage(void);
 extern void web_flash_stage_len(uint32_t n);
 extern uint8_t *web_flash(void);
+extern int web_restore(const uint8_t *b, uint32_t len);
 extern uint32_t web_flash_size(void);
 
 static const char *const BTN[14] = {"FX", "SEL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY",
@@ -83,8 +88,21 @@ static void mo_drain(void)
         mo_count[(p >> 8) & 0xFFu]++;
 }
 extern uint32_t emu_render_ms;                   /* (emu_web.c: a device's frame time, CF_RENDER_MS) */
+static double clk_per, clk_t, clk_next;          /* clockon BPM: MIDI clock pulses under every step (clockoff) */
 static void step(uint32_t ms)
 {
+    if (clk_per > 0 && !wav) {                   /* (1 ms at a time, a pulse whenever one is due) */
+        while (ms--) {
+            if (clk_t >= clk_next) {
+                web_midi_in(0x0Fu | 0xF8u << 8);
+                clk_next += clk_per;
+            }
+            web_step(1);
+            mo_drain();
+            clk_t += 1.0;
+        }
+        return;
+    }
     if (!wav) {
         while (ms) {                             /* (10 ms at a time: MIDI out drained before its queue fills) */
             uint32_t k = ms > 10u ? 10u : ms;
@@ -96,6 +114,14 @@ static void step(uint32_t ms)
     }
     while (ms--) {   /* 1 ms = 44.1 frames: render in 441-frame chunks every 10 ms */
         static uint32_t acc;
+        /* Recording must not stop the clock source used by the same script. */
+        if (clk_per > 0) {
+            if (clk_t >= clk_next) {
+                web_midi_in(0x0Fu | 0xF8u << 8);
+                clk_next += clk_per;
+            }
+            clk_t += 1.0;
+        }
         web_step(1);
         mo_drain();
         if (++acc >= 10u) {
@@ -163,14 +189,17 @@ int main(int argc, char **argv)
     web_boot();
     step(getenv("CF_BOOT_MS") ? (uint32_t)atoi(getenv("CF_BOOT_MS")) : 1600u);   /* (0: the script sees the intro) */
     while (fgets(line, sizeof line, s)) {
-        char cmd[32] = "", a[32] = "", b[32] = "";
+        char cmd[32] = "", a[32] = "", b[32] = "", c[32] = "";
         const char *q = line;
         while (*q == ' ' || *q == '\t')
             q++;
         if (*q == '#')                           /* a comment line ('#' elsewhere is a sharp: A#4) */
             continue;
-        if (sscanf(line, "%31s %31s %31s", cmd, a, b) < 1)
+        if (sscanf(line, "%31s %31s %31s %31s", cmd, a, b, c) < 1)
             continue;
+#ifdef CF_BLE_UI_HEADLESS
+        if (!strcmp(cmd, "ble")) { web_ble_fixture(a); continue; }
+#endif
         if (!strcmp(cmd, "wait"))
             step((uint32_t)atoi(a));
         else if (!strcmp(cmd, "key") || !strcmp(cmd, "keyq")) {   /* keyq: no time after it (keys at once) */
@@ -193,6 +222,11 @@ int main(int argc, char **argv)
                 web_buttons(buttons);
                 step(20);
             }
+        } else if (!strcmp(cmd, "clockon")) {      /* clockon BPM: MIDI clock under all that follows (keys too) */
+            clk_per = 60000.0 / (atof(a) * 24.0);
+            clk_t = clk_next = 0;
+        } else if (!strcmp(cmd, "clockoff")) {
+            clk_per = 0;
         } else if (!strcmp(cmd, "clock")) {        /* clock BPM MS: MIDI clock pulses (24 a beat) for MS ms */
             double per = 60000.0 / (atof(a) * 24.0), t = 0, next = 0;
             int ms = atoi(b), done = 0;
@@ -205,10 +239,12 @@ int main(int argc, char **argv)
                 done++;
                 t += 1.0;
             }
-        } else if (!strcmp(cmd, "mnote")) {        /* mnote NOTE VEL: an outside keyboard's note on channel 1 (VEL 0: off) */
+        } else if (!strcmp(cmd, "mnote")) {        /* mnote NOTE VEL [CH]: an outside keyboard's note on channel CH
+                                                    * (1..16, default 1; VEL 0: off) */
             int nt = atoi(a) & 127, vl = atoi(b) & 127;
-            web_midi_in(vl ? 0x09u | 0x90u << 8 | (uint32_t)nt << 16 | (uint32_t)vl << 24
-                           : 0x08u | 0x80u << 8 | (uint32_t)nt << 16);
+            uint32_t ch = c[0] ? (uint32_t)(atoi(c) - 1) & 15u : 0u;
+            web_midi_in(vl ? 0x09u | (0x90u | ch) << 8 | (uint32_t)nt << 16 | (uint32_t)vl << 24
+                           : 0x08u | (0x80u | ch) << 8 | (uint32_t)nt << 16);
             step(1);
         } else if (!strcmp(cmd, "midi")) {         /* midi start | continue | stop */
             web_midi_in(0x0Fu | (!strcmp(a, "start") ? 0xFAu : !strcmp(a, "continue") ? 0xFBu : 0xFCu) << 8);
@@ -226,6 +262,13 @@ int main(int argc, char **argv)
                 web_perf_reset();
             else
                 web_perf_print(a);
+        } else if (!strcmp(cmd, "restore")) {      /* restore FILE: a backup's objects (tools/backup_objects.py) */
+            FILE *rf = fopen(a, "rb");
+            static uint8_t rb[1u << 20];
+            uint32_t rn = rf ? (uint32_t)fread(rb, 1, sizeof rb, rf) : 0u;
+            if (rf)
+                fclose(rf);
+            printf("restore %s: %d objects\n", a, web_restore(rb, rn));
         } else if (!strcmp(cmd, "dump")) {
             uint32_t on = 0, c;
             web_dump();

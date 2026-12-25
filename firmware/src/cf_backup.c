@@ -10,20 +10,27 @@
  *   66 GET      id, offset u32, count (<= 256) -> id, rc, offset u32, count, pack7 data
  *   67 PUT      0 begin (id, size u32, crc u32) / 1 data (id, offset u32, pack7) / 2 commit (id) / 3 abort (id)
  *   72 RESTART  -> rc; the device restarts once the host has the reply
+ *   80 USB AUDIO -> schema 1, count, count x u32 (read-only; tools/cf_usb_audio_stats.py)
+ *   81 FLASH AUDIO -> schema 1, count, count x u32 (read-only)
+ *   82 EVENT TRACE [lane, offset u32] -> schema 1, lane, metadata count, metadata u32[], event count, events
+ *   86 RESET REPORT -> schema 1, count, count x u32 (read-only; tools/cf_reset_report.py)
+ *   87 USB HOST REPORT -> schema 1, byte count u14, pack7 bytes (read-only; fm1_install.py --usb-host-report)
  *
  * Objects. Those CoralFlower shares with ChoralRoot keep ChoralRoot's ids and formats (the sounds: a ChoralRoot backup's
  * sounds restore here, and back): 6, 7 the user sound banks (upreset.c, 2 x 16 records), 8 the FM6 patch bank
  * (fm6_bank.c; Felucca 1.0's and Melodee's older banks too, converted at the next boot), 9 the VA patch store
  * (va_store.c), 10, 11 the FM6 patch store (fm6_ustore.c, slots 1..16, 17..32). CoralFlower's own have ids of their
  * own, so a ChoralRoot record never lands in them: 30 the settings (cf_settings.c cf_rec_t, "CFS1"), 31 the loop
- * (cf_loop.c cfl_data_t, "CFL1": 0.4 has no looper, a loop restored becomes a pattern at the next power-on), 50..55 the sequencer's patterns and song (cf_sequi.c sq_store_t, "CFQ6", in its six
- * objects as flash keeps them; 0.3.1), 56..58 the chord, bass and LAYER sounds' unsaved edits (cf_settings.c
+ * (cf_loop.c cfl_data_t, "CFL1": 0.4 has no looper, a loop restored becomes a pattern at the next power-on),
+ * 50..55 and 68 the sequencer's patterns and song (cf_sequi.c sq_store_t, "CFQ6", seven chunks),
+ * 56..58 the chord, bass and LAYER sounds' unsaved edits (cf_settings.c
  * cfk_rec_t, "CFK1"; 0.4.2: older firmware does not list them, so their restore skips them), 59 the patterns' own
  * sounds (cf_settings.c cfps_rec_t, "CFR1"; 0.5), 60..67 the eight tweaked pattern sounds (cfk_rec_t; 0.5). ChoralRoot's 1 (its settings) and 40..49 (its loops) are refused (rc 1: the page
  * reports them skipped).
  *
  * Reads come from flash (the current record of each object, checked at LIST: storage.c st_current) in 256-byte windows: no RAM copy, the audio
- * keeps running. LIST first writes a settings or a sequencer change not yet saved. A PUT is staged in cfb_raw and checked whole
+ * keeps running. LIST first writes a settings or a sequencer change not yet saved, and a logged object's newest record
+ * whole where it is kept as changes (storage.c st_dput, 0.6). A PUT is staged in cfb_raw and checked whole
  * before one commit through storage.c's protocol (st_save: the other copy, the header last): a torn write leaves the
  * previous copy. A begin or a commit while the loop plays or records answers 3 (busy: the page retries); the commit's
  * erase holds the audio about 45 ms, which a restore accepts. A restored settings record locks the settings
@@ -33,21 +40,23 @@
 #define CRB_HDR0 0x7Du
 #define CRB_HDR1 0x46u
 #define CRB_HDR2 0x4Cu
-enum { CRB_INFO = 1, CRB_LIST = 65, CRB_GET, CRB_PUT, CRB_RESTART = 72 };
+enum { CRB_INFO = 1, CRB_LIST = 65, CRB_GET, CRB_PUT, CRB_RESTART = 72, CRB_USB_AUDIO = 80, CRB_FLASH_AUDIO = 81, CRB_EVENT_TRACE = 82, CRB_UI_STATS = 83, CRB_RENDER_STATS = 84,
+       CRB_AUDIO_STATS = 85, CRB_RESET_REPORT = 86, CRB_USB_HOST_REPORT = 87 };
 #define CRB_VA 9u
 #define CRB_FM6S 10u                                 /* 10, 11: the FM6 patch store's halves */
 #define CFB_SET 30u                                  /* CoralFlower's settings record */
 #define CFB_LOOP 31u                                 /* CoralFlower's loop */
-#define CFB_SEQ 50u                                  /* 50..55: the sequencer's six objects (OBJ_CFSEQ0..5) */
+#define CFB_SEQ 50u                                  /* 50..55: the first six sequencer objects */
+#define CFB_SEQ6 68u                                 /* seventh chunk; existing sound IDs stay unchanged */
 #define CFB_EDIT 56u                                 /* 56..58: the sounds' unsaved edits (OBJ_CFEDIT0..2) */
 #define CFB_PSND 59u                                 /* 59: the patterns' own sounds (OBJ_CFPSND, 0.5) */
 #define CFB_TWK 60u                                  /* 60..67: the tweaked pattern sounds (OBJ_CFTWK0..7, 0.5) */
 static const uint8_t CRB_IDS[] = {6, 7, 8, CRB_VA, CRB_FM6S, CRB_FM6S + 1u, CFB_SET, CFB_LOOP,
-                                  CFB_SEQ, CFB_SEQ + 1u, CFB_SEQ + 2u, CFB_SEQ + 3u, CFB_SEQ + 4u, CFB_SEQ + 5u,
+                                  CFB_SEQ, CFB_SEQ + 1u, CFB_SEQ + 2u, CFB_SEQ + 3u, CFB_SEQ + 4u, CFB_SEQ + 5u, CFB_SEQ6,
                                   CFB_EDIT, CFB_EDIT + 1u, CFB_EDIT + 2u, CFB_PSND,
                                   CFB_TWK, CFB_TWK + 1u, CFB_TWK + 2u, CFB_TWK + 3u, CFB_TWK + 4u, CFB_TWK + 5u,
                                   CFB_TWK + 6u, CFB_TWK + 7u};
-_Static_assert(SQ_NCHUNK == 6u, "backup: one id per sequencer object");
+_Static_assert(SQ_NCHUNK == 7u, "backup: one id per sequencer object");
 #define CRB_N ((uint32_t)sizeof CRB_IDS)
 /* an FM6 bank of earlier firmware, as fm6_bank.c fm6_bank_import takes it at boot: Felucca 1.0's (27 records, version
  * 1) or Melodee's before its version 2 (32 packed voices) */
@@ -152,14 +161,16 @@ static uint32_t crb_obj(uint32_t id)                 /* storage.c's object of an
         return CF_SET_OBJ;
     if (id == CFB_LOOP)
         return OBJ_CFLOOP;
-    if (id >= CFB_TWK)
+    if (id >= CFB_TWK && id < CFB_TWK + CFK_NSLOT)
         return (uint32_t)OBJ_CFTWK0 + id - CFB_TWK;
     if (id == CFB_PSND)
         return OBJ_CFPSND;
-    if (id >= CFB_EDIT)
+    if (id >= CFB_EDIT && id < CFB_EDIT + 3u)
         return (uint32_t)OBJ_CFEDIT0 + id - CFB_EDIT;
-    if (id >= CFB_SEQ)
-        return (uint32_t)OBJ_CFSEQ0 + id - CFB_SEQ;
+    if (id == CFB_SEQ6)
+        return OBJ_CFSEQ6;
+    if (id >= CFB_SEQ && id < CFB_SEQ + 6u)
+        return sq_chunk_obj(id - CFB_SEQ);
     return id == 8u ? (uint32_t)OBJ_FM6BANK : id == CRB_VA ? (uint32_t)OBJ_VASTORE
          : id >= CRB_FM6S ? (uint32_t)OBJ_FM6STORE0 + id - CRB_FM6S : (uint32_t)OBJ_UPRESET0 + id - 6u;
 }
@@ -170,6 +181,7 @@ static uint32_t crb_obj(uint32_t id)                 /* storage.c's object of an
 static void cf_factory_erase(void)
 {
     uint32_t i, c;
+    st_async_drain();
     cfs_restore_lock = 1;                            /* (nothing saved from RAM over it any more) */
     sq_dirty = 0;
     for (i = 0; i < CRB_N; i++)
@@ -198,18 +210,25 @@ static void crb_list(void)
 {
     uint32_t i, crc[CRB_N];
     st_hdr_t h;
-    if (!cr_safe && !cfs_restore_lock && cfs_fnv(&cs, sizeof cs) != cfs_saved)
+    st_async_drain();
+    if (!cr_safe && !cfs_restore_lock && cfs_current_hash() != cfs_saved)
         cf_settings_write(0);                        /* a change not yet saved goes in first .. */
     if (!cr_safe && !cfs_restore_lock && sq_dirty)
         sq_save_write();                             /* .. the sequencer's too (playing or not: a backup is taken now) */
     if (!cr_safe && !cfs_restore_lock) {
         cfk_flush();                                 /* .. and the sounds' edits, the patterns' own sounds */
         cfps_flush();
+        dm_flush();                                  /* .. the drum machine's (0.6) */
     }
     for (i = 0; i < CRB_N; i++) {
         uint32_t id = CRB_IDS[i];
         crb.at[i] = crb.size[i] = crc[i] = 0;
         if (flash_ok && st_current(crb_obj(id), &h) >= 0) {   /* (the newest record, the settings' log too) */
+            if (st_cur_d &&                          /* (0.6: changes on it, written whole first: GET reads one piece. */
+                (st_put(crb_obj(id), st_buf, h.len, ST_WHOLE) || st_current(crb_obj(id), &h) < 0 || st_cur_d)) {
+                fm1_wdt_feed();                      /* .. Not possible, SAFE MODE or a flash error: not offered) */
+                continue;
+            }
             crb.at[i] = st_at;
             crb.size[i] = h.len;
             crc[i] = h.crc;
@@ -265,11 +284,18 @@ static int crb_size_ok(uint32_t id, uint32_t len)   /* a begin's size for this i
     if (id >= CFB_EDIT && id < CFB_EDIT + 3u)
         return !len || len == sizeof(cfk_rec_t);
     if (id == CFB_PSND)
-        return !len || len == sizeof(cfps_rec_t);
+        return !len || len == sizeof(cfps_rec_t) || len == CFPS_OLD_SIZE;
     if (id >= CFB_TWK && id < CFB_TWK + CFK_NSLOT)
         return !len || len == sizeof(cfk_rec_t);
-    if (id >= CFB_SEQ && id < CFB_SEQ + SQ_NCHUNK)  /* (a later format reads this one's lengths in, as sq_load does) */
-        return !len || len == sq_chunk_len(id - CFB_SEQ);
+    if (id == CFB_SEQ6)
+        return !len || len == sq_chunk_len(6u);
+    if (id >= CFB_SEQ && id < CFB_SEQ + 6u) {
+        uint32_t k = id - CFB_SEQ;
+        uint32_t old6 = __builtin_offsetof(sq_store_t, pat) + SQ_OLD_NPAT * sizeof(sq_pat_t);
+        uint32_t old5 = __builtin_offsetof(sq_store_t, pat) + SQ_OLD_NPAT * SQ_PAT5;
+        return !len || len == sq_chunk_len(k) ||
+               (k == 5u && (len == old6 - k * SQ_CHUNK || len == old5 - k * SQ_CHUNK));
+    }
     return 0;
 }
 static int cfb_set_ok(const cf_rec_t *r, uint32_t len)   /* cf_settings_load's checks (len: the record as written,
@@ -303,14 +329,15 @@ static uint32_t crb_commit(void)
         cf_message("Settings restored: restart");
         return 0;
     }
-    if (id == CFB_LOOP) {
-        if (len && !cfb_loop_ok((const cfl_data_t *)raw, len))
+    if (id == CFB_LOOP) {                            /* (0.3.1's loop, or since 0.6 the drum machine's record) */
+        if (len && !cfb_loop_ok((const cfl_data_t *)raw, len) && !dm_rec_ok(raw, len))
             return 2;
         if (st_save(OBJ_CFLOOP, raw, len))
             return 4;
+        dm_restore_lock = 1;                         /* (the drum machine keeps nothing over it till the restart) */
         return 0;                                    /* (the restart loads it, stopped, as at power-on) */
     }
-    if (id >= CFB_TWK) {                             /* a tweaked pattern sound: read in at the restart */
+    if (id >= CFB_TWK && id < CFB_TWK + CFK_NSLOT) {   /* a tweaked pattern sound: read in at the restart */
         const cfk_rec_t *r = (const cfk_rec_t *)raw;
         if (len && !(cfk_valid(r, r->part) && r->part < 3u && (!r->edited || (r->pat1 && r->pat1 <= SQ_NPAT))))
             return 2;
@@ -321,7 +348,7 @@ static uint32_t crb_commit(void)
         return 0;
     }
     if (id == CFB_PSND) {                            /* the patterns' own sounds: read in at the restart */
-        if (len && !cfps_valid((const cfps_rec_t *)raw))
+        if (len && !cfps_record_valid((const cfps_rec_t *)raw, len))
             return 2;
         if (st_save(OBJ_CFPSND, raw, len))
             return 4;
@@ -329,8 +356,8 @@ static uint32_t crb_commit(void)
         cf_message("Patterns restored: restart");
         return 0;
     }
-    if (id >= CFB_EDIT) {                            /* a part's unsaved edits: put back at the restart, if made on the
-                                                      * sound the part then has (cf_settings.c cfk_load) */
+    if (id >= CFB_EDIT && id < CFB_EDIT + 3u) {       /* a part's unsaved edits: put back at the restart, if made on
+                                                      * the sound the part then has (cf_settings.c cfk_load) */
         if (len && !cfk_valid((const cfk_rec_t *)raw, id - CFB_EDIT))
             return 2;
         if (st_save(crb_obj(id), raw, len))
@@ -339,12 +366,17 @@ static uint32_t crb_commit(void)
         cf_message("Sounds restored: restart");
         return 0;
     }
-    if (id >= CFB_SEQ) {                             /* a part of the sequencer's store: the first holds its head; the
-                                                      * whole is checked at the restart (sq_load: its FNV) */
+    if ((id >= CFB_SEQ && id < CFB_SEQ + 6u) || id == CFB_SEQ6) {
+        /* A store chunk: the first holds its head; sq_load checks the whole
+         * record at restart, including its length and FNV checksum. */
         uint32_t head[2];                            /* magic, size (read as bytes: the store outgrows cfb_raw) */
         memcpy(head, raw, sizeof head);
-        if (len && id == CFB_SEQ && (head[0] != SQ_MAGIC || head[1] != sizeof sq_st ||
-                                     raw[__builtin_offsetof(sq_store_t, song.n)] > SQ_SONG))
+        uint32_t old6 = __builtin_offsetof(sq_store_t, pat) + SQ_OLD_NPAT * sizeof(sq_pat_t);
+        uint32_t old5 = __builtin_offsetof(sq_store_t, pat) + SQ_OLD_NPAT * SQ_PAT5;
+        if (len && id == CFB_SEQ &&
+            (!((head[0] == SQ_MAGIC && (head[1] == sizeof sq_st || head[1] == old6)) ||
+               (head[0] == SQ_MAGIC5 && head[1] == old5)) ||
+             raw[__builtin_offsetof(sq_store_t, song.n)] > SQ_SONG))
             return 2;
         if (st_save(crb_obj(id), raw, len))
             return 4;
@@ -439,7 +471,300 @@ static uint32_t crb_put(const uint8_t *a, uint32_t n)
     return 0;
 }
 
+static uint32_t cf_main_loop_max_ms;
+static void cf_main_loop_elapsed(uint32_t start_ms)
+{
+    uint32_t elapsed = fm1_ms - start_ms;
+    if (elapsed > cf_main_loop_max_ms) cf_main_loop_max_ms = elapsed;
+}
+
+/* 85 AUDIO STATS: append fields without moving older counters. The audio and
+ * main-loop window maxima restart on each read; includes drawing and idle. */
+static void crb_audio_stats(void)
+{
+    uint32_t v[53], k = 0, i;
+    v[k++] = fm1_ms;
+    v[k++] = felucca_dbg.halves;
+    v[k++] = felucca_dbg.late;
+    v[k++] = felucca_dbg.max_us;
+    v[k++] = audio_win_max;
+    audio_win_max = 0;
+    v[k++] = audio_tight_halves;
+    v[k++] = shed_count;
+    v[k++] = voice_kills;
+    v[k++] = voice_steals;
+    v[k++] = cr_dbg.c1;
+    v[k++] = cr_dbg.c1_jobs;
+    v[k++] = vl_all;
+    v[k++] = vl_wait;
+    for (i = 0; i < 5u; i++)
+        v[k++] = i < NSND ? vl_us[i] : 0u;
+    for (i = 0; i < 5u; i++)
+        v[k++] = i < NSND ? vl_cost[i] : 0u;
+    for (i = 0; i < NPART; i++) {
+        uint32_t j, n = 0;
+        for (j = 0; j < NVOICE; j++)
+            n += trk[i].v[j].active && trk[i].v[j].stage != 4u;
+        v[k++] = trk_nvoice(&trk[i]) | n << 8;          /* the cap, and the voices sounding now */
+    }
+    for (i = 0; i < CRP_N; i++)                         /* each stage's longest half since the last read, us (cr_cpu1.h:
+                                                         * tick, core 0's parts, core 1's job, fx, master, wait) */
+        v[k++] = cr_dbg.win_max[i] / CR_PROF_PER_US;
+    cr_dbg.win_reset = 1;
+    v[k++] = audio_tight_c1;                            /* (core 1's halves over 70 %: voice_tight_c1) */
+    for (i = 0; i < NPART && k < NELEM(v); i++) {       /* each part's longest half of note-ons since the last read, us */
+        v[k++] = vl_non_max[i];
+        vl_non_max[i] = 0;
+    }
+    for (i = 0; i < VLS_N && k < NELEM(v); i++) {       /* the step's burst by segment (voice.c VLS_) */
+        v[k++] = vl_seg_max[i];
+        vl_seg_max[i] = 0;
+    }
+    while (k < 52u)
+        v[k++] = 0;
+    v[k++] = cf_main_loop_max_ms;
+    cf_main_loop_max_ms = 0;
+    crb_b(1); crb_b(NELEM(v));
+    for (i = 0; i < NELEM(v); i++) crb_u32(v[i]);
+}
+
+#if FELUCCA_UAC
+/* Separate command: existing USB diagnostic schema and backup format stay valid. */
+#ifdef CF_FLASH_COOP
+static void st_flash_snapshot(uint32_t *v);
+static void crb_flash_audio(void)
+{
+    uint32_t v[13];
+    st_flash_snapshot(v);                  /* main-loop counters; no write, reset or save */
+    crb_b(1); crb_b(NELEM(v));
+    for (uint32_t i=0;i<NELEM(v);i++) crb_u32(v[i]);
+}
+#endif
+/* Read-only diagnostic snapshot over MIDI, also while EP2 is recording (CDC is absent then).
+ * Counter order is the schema in tools/cf_usb_audio_stats.py. No clearing, saving or stream restart. */
+static void crb_usb_audio(void)
+{
+    uint32_t v[27], i;
+    fm1_irq_off();
+    v[0] = fm1_ms;
+    v[1] = ua.r48 ? UA_RATE48 : UA_RATE;
+    v[2] = UA_CAP_CHANNELS;
+    v[3] = ua.cap_alt;
+    v[4] = ua.cap_hold;
+    v[5] = usb.suspended;
+    v[6] = ua.cw - ua.cr;
+    v[7] = ua.cap_underruns;
+    v[8] = ua.cap_overruns;
+    v[9] = ua.tx_packets;
+    v[10] = ua.missed_frames;
+    v[11] = ua_dbg.arm_gap_max / FM1_TICKS_PER_US;
+    v[12] = ua.poll_max_ticks / FM1_TICKS_PER_US;
+    v[13] = ua.service_max_ticks / FM1_TICKS_PER_US;
+    v[14] = ua.rs_blocks ? ua.rs_ticks / ua.rs_blocks / FM1_TICKS_PER_US : 0u;
+    v[15] = ua.rs_max_ticks / FM1_TICKS_PER_US;
+    v[16] = ua_dbg.opens;
+    v[17] = ua.rate_changes;
+    v[18] = felucca_dbg.halves;
+    v[19] = felucca_dbg.last_us;
+    v[20] = felucca_dbg.max_us;
+    v[21] = felucca_dbg.late;
+    v[22] = cr_dbg.stale;
+    v[23] = cr_dbg.c1;
+    v[24] = st_erases;
+    v[25] = st_holes;
+    v[26] = ua_dbg.holds;
+    fm1_irq_on();
+    crb_b(1);
+    crb_b(NELEM(v));
+    for (i = 0; i < NELEM(v); i++)
+        crb_u32(v[i]);
+}
+#endif
+
+/* The previous run's end, one boot deep (cf_reset_report.h, GPT's 0.7.2-rc25). One snapshot per boot: the guard's
+ * pending/failed counters are cleared after 30 s, its mode/counted and dbg.prev_stage still describe the reset */
+static void crb_reset_report(void)
+{
+    uint32_t stage = felucca_dbg.prev_stage;
+    uint32_t stage_valid = cf_reset.previous_path != CF_PATH_UNKNOWN &&
+        ((stage >= BS_LOOP_INPUT && stage <= BS_LOOP_DRAW) || (stage >= BS_LOOP_IDLE && stage < BS_N));
+#ifdef CF_EMU
+    uint32_t hardware = 0, fault_record = 0, vec = 0, pc = 0;
+#else
+    uint32_t hardware = 1;
+    uint32_t fault_record = cf_reset.previous_path == CF_PATH_FAULT && fm1_crash.magic == FM1_CRASH_MAGIC;
+    uint32_t vec = fault_record ? fm1_crash.vec : 0u, pc = fault_record ? fm1_crash.pc : 0u;
+#endif
+    uint32_t fields[] = {hardware, cf_reset.p3_rst, cf_reset.rst_src, cf_reset.p3_ok,
+                         cf_reset.previous_path, stage, stage_valid, bootguard.mode, bootguard.counted,
+                         fault_record, vec, pc, bootguard.cls, fm1_ms};
+    uint32_t i;
+    crb_b(1);
+    crb_b(NELEM(fields));
+    for (i = 0; i < NELEM(fields); i++)
+        crb_u32(fields[i]);
+}
+
+/* Searches survive Host Off, so a computer can read them without a reboot.
+ * Use the existing reply scratch; no flash write or counter reset. */
+static void crb_usb_host_report(void)
+{
+    uint32_t n;
+#if CR_USB_HOST
+    n = uh_report(CRB_DATA);
+#else
+    n = 202u;
+    memset(CRB_DATA, 0, n);
+    CRB_DATA[0] = 2;
+    CRB_DATA[198] = 3;
+    CRB_DATA[200] = (uint8_t)cf_usb_host_mode();
+    CRB_DATA[201] = (uint8_t)cf_usb_host_wanted();
+#endif
+    crb_b(2);
+    crb_b(n & 127u);
+    crb_b(n >> 7);
+    crb_pack(CRB_DATA, n);
+}
+
 /* ------------------------------------------------------------------ the dispatcher --- */
+#if CF_EVENT_DIAG
+/* Read only: no arming/clearing, flash traffic or control injection. All main
+ * counters are copied between frames; IRQ totals join one bounded snapshot. */
+static void crb_render_stats(void)
+{
+    uint32_t v[13u + CFR_VALUES];
+    fm1_irq_off();
+    v[0] = fm1_ms; v[1] = fm1_ticks(); v[2] = FM1_TICKS_PER_US;
+#ifdef CF_EMU
+    v[3] = 0;
+#else
+    v[3] = 1;
+#endif
+    v[4] = cf_render.audio; v[5] = cf_render.timer;
+    v[6] = cu.scr; v[7] = cu.pop; v[8] = cs.snd[0];
+    v[9] = cs.chord.algo; v[10] = cs.chord.tonic;
+    v[11] = cf_sn.out.n; v[12] = cf_render.last_update;
+    for (uint32_t i = 0; i < CFR_VALUES; i++) v[13u + i] = cf_render.v[i];
+    fm1_irq_on();
+    crb_b(1); crb_b(NELEM(v));
+    for (uint32_t i = 0; i < NELEM(v); i++) crb_u32(v[i]);
+}
+/* Passive UI diagnosis, schema1. A single coherent scalar snapshot; never
+ * consumes input edges, clears maxima, changes MODE or reads/writes flash.
+ * The host emulator marks physical scan/LCD counters unavailable (bit0=0).
+ * Existing INFO/backup/80/81/82 layouts are unchanged. */
+static void crb_ui_stats(void)
+{
+    uint32_t v[64], n = 0, now;
+#define CFU_VALUE(value) (v[n++] = (uint32_t)(value))
+    fm1_irq_off();
+    now = fm1_ms;
+    CFU_VALUE(now);
+#ifdef CF_EMU
+    CFU_VALUE(0);                               /* physical scan counters unavailable */
+#else
+    CFU_VALUE(1);
+#endif
+    CFU_VALUE(cu.frames);
+    CFU_VALUE(cf_ui_diag.input_calls);
+    CFU_VALUE(cf_ui_diag.input_gap_max_ms);
+    CFU_VALUE(cf_ui_diag.buttons);
+    CFU_VALUE(cf_ui_diag.encoders);
+    CFU_VALUE(cf_ui_diag.last_control);
+    CFU_VALUE(cf_ui_diag.control_delta);
+    CFU_VALUE(cf_ui_diag.control_ms);
+    CFU_VALUE(cf_ui_diag.phase);
+    CFU_VALUE(cf_ui_diag.phase ? now - cf_ui_diag.phase_ms : 0u);
+    for (uint32_t i = 1; i < CFU_PHASES; i++) CFU_VALUE(cf_ui_diag.max_ms[i]);
+    CFU_VALUE(cu.scr);
+    CFU_VALUE(cu.scr < SCR_N ? cu.page[cu.scr] : 0xffffffffu);
+    CFU_VALUE(squ.pat);
+    CFU_VALUE(squ.trk);
+    CFU_VALUE((!!squ.sel_down) | (!!squ.edit_down) << 1 | (!!squ.glo_down) << 2 | (!!squ.cpy) << 3 |
+              (!!cu.save_hold) << 4 | (!!cu.rec_hold) << 5 | (!!cfr.go) << 6 | (!!cfr.fin) << 7 | (!!sqh.busy) << 8);
+    CFU_VALUE((cs.clock_in & 3u) | (!!cfm.running) << 2 | (!!sqp.on) << 3 | (!!dmp.on) << 4 |
+              (!!cfx_in.active) << 5 | (!!cfx_in.lost) << 6 | (uint32_t)cfx_in.wait << 8 | (!!cfx_in.local) << 10);
+    CFU_VALUE(cfx_in.last_ms);
+    CFU_VALUE(cu.pkeys);
+    CFU_VALUE(cu.xkeys);
+    CFU_VALUE(fm1_in.buttons);
+#ifdef CF_EMU
+    CFU_VALUE(host_pressed);
+#else
+    CFU_VALUE(fm1_in.pressed);
+#endif
+    CFU_VALUE(fm1_in.notes);
+#ifdef CF_EMU
+    CFU_VALUE(host_notes);
+    for (uint32_t i = 0; i < 5; i++) CFU_VALUE(0);
+#else
+    CFU_VALUE(fm1_in.notes_pressed);
+    CFU_VALUE(fm1_in.frames);
+    CFU_VALUE(fm1_in_stat.ticks);
+    CFU_VALUE((uint32_t)(fm1_ticks() - fm1_in_stat.last) / FM1_TICKS_PER_US);
+    CFU_VALUE(fm1_in_stat.gap_max / FM1_TICKS_PER_US);
+    CFU_VALUE(fm1_lcd_timeouts);
+#endif
+    CFU_VALUE(fb_tiles_sent);
+    for (uint32_t i = 0; i < 3u; i++) {
+        uint32_t raw = 0;
+#ifndef CF_EMU
+        for (uint32_t j = 0; j < 4u && i * 4u + j < FM1_NCOL; j++)
+            raw |= (uint32_t)fm1_in.raw[i * 4u + j] << (8u * j);
+#endif
+        CFU_VALUE(raw);
+    }
+    for (uint32_t i = 0; i < 7u; i++) {
+#ifdef CF_EMU
+        CFU_VALUE(host_enc[i]);
+#else
+        CFU_VALUE((int32_t)fm1_in.enc_steps[i]);
+#endif
+    }
+    CFU_VALUE(felucca_dbg.halves);
+    fm1_irq_on();
+#undef CFU_VALUE
+    crb_b(1); crb_b(n);
+    for (uint32_t i = 0; i < n; i++) crb_u32(v[i]);
+}
+
+/* Main-loop read, no save/clear/arm. Details can be replaced within a second:
+ * no records are returned while active. After ten seconds all writers refuse
+ * further events. MODE also runs in main; generation is stable within a page. */
+static void crb_event_trace(uint32_t lane, uint32_t offset)
+{
+    uint32_t m[22], n, age = fm1_ticks() - cf_diag.t0;
+    m[0] = cf_diag.generation;
+    m[1] = cf_diag.active && age < CFD_SECONDS * 1000000u * FM1_TICKS_PER_US;
+    m[2] = FM1_TICKS_PER_US;
+    m[3] = cf_diag.ms;
+    m[4] = cf_diag.t0;
+    m[5] = CFD_SECONDS * 1000000u * FM1_TICKS_PER_US;
+    m[6] = offset;
+    for (uint32_t i = 0; i < CFD_LANES; i++) {
+        m[7+i] = cf_diag.n[i];
+        m[10+i] = cf_diag.dropped[i];
+        m[13+i] = cf_diag.max_emit[i];
+    }
+    m[16] = cf_diag.flash_seq;
+    m[17] = cf_diag.flash_at;
+    m[18] = cf_diag.flash_ticks;
+    m[19] = cf_diag_summary_count();
+    m[20] = cf_diag.saturated[0] | cf_diag.saturated[1] << 1 | cf_diag.saturated[2] << 2;
+    m[21] = cf_diag.max_audio_hook;
+    uint32_t count = lane == CFD_SUMMARY_LANE ? m[19] : m[7+lane];
+    n = !m[1] && offset < count ? count - offset : 0u;
+    if (n > 8u) n = 8u;
+    crb_b(2); crb_b(lane); crb_b(NELEM(m));
+    for (uint32_t i = 0; i < NELEM(m); i++) crb_u32(m[i]);
+    crb_b(n);
+    for (uint32_t i = 0; i < n; i++) {
+        cf_diag_event_t e;
+        (void)cf_diag_read_event(lane, offset + i, &e);
+        crb_u32(e.ticks); crb_u32(e.tag); crb_u32(e.a); crb_u32(e.b);
+    }
+}
+#endif
 /* f: the bytes between F0 and F7 (7D 46 4C cmd args); 1 = answered */
 static int crb_handle(const uint8_t *f, uint32_t n)
 {
@@ -497,6 +822,45 @@ static int crb_handle(const uint8_t *f, uint32_t n)
             crb.reboot_ms = fm1_ms;
         crb.reboot = 1;
         break;
+    case CRB_AUDIO_STATS:
+        if (na) return 0;
+        crb_audio_stats();
+        break;
+    case CRB_RESET_REPORT:
+        if (na) return 0;
+        crb_reset_report();
+        break;
+    case CRB_USB_HOST_REPORT:
+        if (na) return 0;
+        crb_usb_host_report();
+        break;
+#if CF_EVENT_DIAG
+    case CRB_RENDER_STATS:
+        if (na) return 0;
+        crb_render_stats();
+        break;
+    case CRB_UI_STATS:
+        if (na) return 0;
+        crb_ui_stats();
+        break;
+    case CRB_EVENT_TRACE:
+        if (na != 0u && (na != 6u || a[0] > CFD_SUMMARY_LANE || a[5] > 15u)) return 0;
+        crb_event_trace(na ? a[0] : 0u, na ? crb_r32(a + 1) : 0u);
+        break;
+#endif
+#if FELUCCA_UAC
+    case CRB_USB_AUDIO:
+        if (na)
+            return 0;
+        crb_usb_audio();
+        break;
+#ifdef CF_FLASH_COOP
+    case CRB_FLASH_AUDIO:
+        if (na) return 0;
+        crb_flash_audio();
+        break;
+#endif
+#endif
     default:
         return 0;
     }
@@ -528,6 +892,7 @@ static void crb_leave(void)
     }
     if (age < CRB_LEAVE_MAX && (crb.reboot != 3u || age < CRB_LEAVE_MIN || now - crb.gone_ms < CRB_LEAVE_GRACE))
         return;
+    st_async_drain();
     crb.reboot = 0;
     CRB_REBOOT();
 }

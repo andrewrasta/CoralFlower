@@ -64,6 +64,7 @@ int emu_fw_boot_options(int fail, const char *reason, int stage)
 }
 static void emu_boot_guard(void)                  /* main.c fm1_cstart + dbg_boot */
 {
+    uint32_t marker = cf_reset_take_marker();
     uint32_t mode = bootguard_step(&bootguard, emu_reset_reason);
     if (mode == BOOT_UBOOT) {
         printf("boot: UBOOT (ROM boot): reset %s, the guard cleared\n", bootguard_class_name(bootguard.cls));
@@ -79,6 +80,8 @@ static void emu_boot_guard(void)                  /* main.c fm1_cstart + dbg_boo
     felucca_dbg.prev_stage = felucca_dbg.stage;
     felucca_dbg.prev_rst = emu_reset_reason;
     CR_STAGE(BS_GUARD);
+    cf_reset_capture(emu_reset_reason & 0xffu, (emu_reset_reason & BG_RST_CORE) ? 0x20u : 0u, 1, marker);
+    cf_reset_marker = CF_PATH_TAG + CF_PATH_RUNNING;
     printf("boot: %s reset %s failed %u pending %u counted %u prev_stage %u (%s)\n", bootguard_mode_name(mode),
            bootguard_class_name(bootguard.cls), (unsigned)bootguard.failed, (unsigned)bootguard.pending,
            (unsigned)bootguard.counted, (unsigned)felucca_dbg.prev_stage, bootguard_stage_name(felucca_dbg.prev_stage));
@@ -124,6 +127,10 @@ void emu_fw_init(int demo)
         master_boot();
     }
     fm6_init();
+#if CR_CPU1
+    cr_c1_boot();                                 /* main.c's: the second core (here a stub that runs each job when
+                                                   * handed), as the build's default says (CR_C1_OFF_DEFAULT) */
+#endif
     for (i = 0; i < NTRK; i++) {                  /* main.c felucca_init: the parts' defaults */
         track_defaults(&trk[i]);
         set_engine_of(&trk[i], ENGI_FM6);
@@ -165,9 +172,11 @@ void emu_fw_tick(uint32_t ms)
     down = b & ~in_btn;
     for (i = 0; i < EMU_NBTN; i++) {
         uint32_t m = 1u << i;
-        if (down & m)
+        if (down & m) {
             btn_ms[i] = ms;
-        else if ((in_btn & m) && !(b & m) && ms - btn_ms[i] < EMU_RELEASE_MS)
+            if (i < 14u)
+                emu_btn_t0[i] = fm1_ticks();      /* (hal/fm1_input.h btn_t0) */
+        } else if ((in_btn & m) && !(b & m) && ms - btn_ms[i] < EMU_RELEASE_MS)
             b |= m;                               /* (held at least the debounce time) */
     }
     in_btn = b;
@@ -217,7 +226,9 @@ void emu_fw_frame(void)                           /* main.c's loop body (coralfl
         emu_hal.ui_lock_max_us = d;
     cf_ui_draw();
     cr_update_poll();                             /* main.c: OCT- + OCT+ + HOME held 5 s */
+    CFU_MARK(CFU_SETTINGS);
     settings_poll();                              /* main.c: the settings record, once quiet (cf_settings.c) */
+    CFU_MARK(CFU_IDLE);
     if (fm1_ms > BG_SETTLE_MS && bootguard.pending)
         bootguard_settled(&bootguard);
     felucca_dbg.stage = BS_LOOP_IDLE;
@@ -320,7 +331,7 @@ void emu_fw_dump(void)
     }
     printf("\n");
     printf("  screen %s  algo %u quantize %u key %u scale %u octave %d glide %u\n", SCR_NAME[cu.scr],
-           (unsigned)cs.chord.algo, (unsigned)cs.chord.quantize, (unsigned)cs.chord.tonic, (unsigned)cs.chord.scale,
+           (unsigned)cs.chord.algo, (unsigned)ui_quantize(), (unsigned)cs.chord.tonic, (unsigned)cs.chord.scale,
            (int)cs.chord.octave,
            (unsigned)(trk[0].p[P_GLIDE] > 0 ? cfe_glide_ms(trk[0].p[P_GLIDE]) : 0u));   /* (GLIDE: the chord sound's, 0.5) */
     cf_chord_name(cf_sn.out.root_pc, cf_sn.out.mask, cf_sn.out.bass_pc, &cu_spell, nm);
@@ -389,6 +400,9 @@ void emu_fw_dump(void)
         for (i = 0; i < NPART; i++)
             printf(" %u", (unsigned)trk_nvoice(&trk[i]));
 #endif
+#if CR_CPU1
+        printf("; core 1 %s, jobs %u", cr_dualcore_active() ? "on" : "off", (unsigned)cr_dbg.c1_jobs);
+#endif
         printf("\n");
         emu_model_over85 = emu_model_over100 = emu_model_max = 0;
     }
@@ -403,6 +417,8 @@ void emu_fw_dump(void)
     printf("\n");
     printf("  settings: %s, key %u, colour %u, saved %08X now %08X\n", cfs_loaded ? "loaded" : "defaults",
            (unsigned)cs.chord.tonic, (unsigned)cs.accent, (unsigned)cfs_saved, (unsigned)cfs_fnv(&cs, sizeof cs));
+    printf("  midi in: NOTES IN %u, IN CH %u (0 all), chord ch %u, bass ch %u\n", (unsigned)cs.notes_in,
+           (unsigned)cfp_cfg.in_ch, (unsigned)cs.ch_chord + 1u, (unsigned)cs.ch_bass + 1u);
     {                                             /* what a power-on brings back (cf_settings.c, cf_sequi.c sq_resume) */
         uint32_t k;
         printf("  kept: resume %02X (play: %s %u), edits", (unsigned)cs.resume, sqk.song ? "song from block" : "pattern",
@@ -429,6 +445,10 @@ void emu_fw_dump(void)
             for (e = 0; squ.pat < SQ_NPAT && e < p->nev; e++)
                 if (p->ev[e].trk == squ.trk)
                     printf(" %u.%u(%u)", (unsigned)p->ev[e].bar, (unsigned)p->ev[e].pos, (unsigned)p->ev[e].root);
+            printf("\n  sq lengths:");                /* (bar.pos+len, 1/24 of a beat: a take's first chord, 0.6.1) */
+            for (e = 0; squ.pat < SQ_NPAT && e < p->nev; e++)
+                if (p->ev[e].trk == squ.trk)
+                    printf(" %u.%u+%u", (unsigned)p->ev[e].bar, (unsigned)p->ev[e].pos, (unsigned)p->ev[e].len);
         }
         {                                         /* (rc2 cost study: part 0's VA patch, what a voice renders) */
             const int8_t *vp = va_patch[0];

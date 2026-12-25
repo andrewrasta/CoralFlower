@@ -31,8 +31,9 @@ before you install anything.
 - **A bass part under your chords** (you can turn it off), with its own sound and range, plus an octaver that doubles each bass note.
 - **An arpeggiator** with nine patterns, including a strum like the one on the Orchid chord synth. It locks to the
   metronome or to an external MIDI clock.
-- **A sequencer** with eight patterns of chords, bass, drums and one more sound (the layer), and a song made of them.
+- **A sequencer** with ten patterns of chords, bass, drums and one more sound (the layer), and a song made of them.
   REC on the main screen records what you play into a new pattern, after a one-bar count-in.
+  In SEQUENCER, turn SELECT to pick a pattern or open SONG. Turn ALGORITHM to select a track or a block in the song.
 - **Six effects** in an order you choose: filter, drive, chorus, phaser, delay and reverb.
 - **About 60 sounds** from two synth engines, virtual analogue and FM: pads, keys, strings and basses. Many pads
   change slowly on their own. Chords and basses have separate lists. Every sound has an editor, and you can save your
@@ -40,8 +41,9 @@ before you install anything.
 - **A plant that grows from your music.** In the Top key layout a flower grows; in the Side layout, a coral.
   Each note of the chord adds a part: a bloom, a bud, a cluster of berries. The plant's structure follows
   [PlantStudio](https://github.com/pdfernhout/PlantStudio), a program that models real plants.
+- **USB audio.** Record the FM-1’s stereo mix at 44.1 or 48 kHz over the same USB connection you use for MIDI.
 - **MIDI over USB.** The chords, the bass and the sequencer's Layer and Drums go out on four channels you set. The
-  FM-1 follows an external MIDI clock or sends its own.
+  FM-1 follows an external MIDI clock or sends its own. With CLOCK set to In, the FM-1 follows MIDI Start, Stop and Continue.
 
 <table>
   <tr>
@@ -71,6 +73,10 @@ your own risk.
 
 ## Build it yourself
 
+- **From a fresh clone.** Nothing generated is in git: every build first writes the fonts, icons, tables and samples
+  into `build/gen/`, with Python 3, Pillow and fontTools. `python3 tools/build.py --gen-only` does that step alone, for
+  any other way of building the firmware. On GitHub, the check workflow (`.github/workflows/check.yml`) builds a fresh
+  clone on every push.
 - **The emulator and the site.** Install the [Emscripten SDK](https://emscripten.org), then run
   `sh tools/emu/web/build_web.sh` and `sh tools/make_site.sh build/site`. The site lands in `build/site/`, with the
   emulator in `build/site/play/`.

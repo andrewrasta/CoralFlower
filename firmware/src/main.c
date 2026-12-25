@@ -13,6 +13,23 @@
  * before counts; 2 in a row -> SAFE MODE (cr_safe: no flash object loaded or saved, factory sounds, no USB audio
  * stream; the installer and OCT- + OCT+ 5 s work), 4 -> UBOOT. Every boot step leaves its number in felucca_dbg.stage
  * (.noinit): after a crash prev_stage says where (console `boot`, the SAFE MODE screen, GEEK OUT). */
+#ifdef CF_UNIT
+/* The BLE wrapper needs the instrument, storage and USB declarations above. */
+static int cf_ble_quiet(void)
+{
+    if (cf_usb_host_busy() || st_async_busy()) return 0;
+    for (uint32_t p = 0; p < NSND; p++)
+        for (uint32_t v = 0; v < NVOICE; v++)
+            if (trk[p].v[v].active) return 0;
+    return 1;
+}
+#include "cf_ble.c"
+#if CF_BLE
+#include "fm1_ble_power.h"
+extern uint32_t _ble_bss_start[], _ble_bss_end[];
+#endif
+#endif
+
 extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end[];
 extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
 
@@ -46,10 +63,6 @@ static void ua_service_paced(uint32_t t0, int from_isr)
         ua_dbg.ovr_seen = ua.cap_overruns;
         ua_log(fm1_ms, 0xFF000000u | (ua.cap_overruns & 0xFFFFu));
     }
-    if (usb.up && usb.config && !usb.suspended && !USB_CDC_ON && ua.cap_alt && !ua_paused) {
-        ua_dbg.arm_calls++;                     /* every call, ungated: the packet slot freed -> the next one armed */
-        ua_tx_fill();                           /* (the frame bookkeeping stays paced, below) */
-    }
     if (!last_ua || gap >= 250u * FM1_TICKS_PER_US) {
         if (from_isr)
             ua_dbg.svc_isr++;
@@ -57,13 +70,24 @@ static void ua_service_paced(uint32_t t0, int from_isr)
             ua_dbg.svc_t5++;
         if (last_ua && gap > ua.poll_max_ticks)
             ua.poll_max_ticks = gap;
+        if (last_ua && gap > 750u * FM1_TICKS_PER_US && ua.cap_alt && !ua.cap_hold) {
+            CFD_EVENT(CFD_USB, CFD_USB_SERVICE_GAP, from_isr, gap, ua.cw - ua.cr);
+            CFD_FLASH_CONTEXT(CFD_USB);
+        }
         last_ua = t0;
         ua_service();
         gap = fm1_ticks() - t0;
         if (gap > ua.service_max_ticks)
             ua.service_max_ticks = gap;
-    } else if (from_isr) {
-        ua_dbg.isr_gated++;
+    } else {
+        /* A full service already checks EP2 on both sides of its frame read (usb_audio.c ua_hw_poll); between
+         * them each call still refills a slot an IN released, so the next packet is armed */
+        if (usb.up && usb.config && !usb.suspended && !USB_CDC_ON && ua.cap_alt && !ua_paused) {
+            ua_dbg.arm_calls++;
+            ua_tx_fill();
+        }
+        if (from_isr)
+            ua_dbg.isr_gated++;
     }
 }
 #endif
@@ -106,12 +130,19 @@ void fm1_timer5_irq(void)
 #endif
     if (felucca_dbg.in_audio) {
         felucca_dbg.nested++;
+#ifdef CFR_TIMER_END
+        CFR_TIMER_END(t0);
+#endif
         t5_nested_ticks += fm1_ticks() - t0;
         return;
     }
 #if FELUCCA_UAC
-    if (usb_sie_owner)
+    if (usb_sie_owner) {
+#ifdef CFR_TIMER_END
+        CFR_TIMER_END(t0);
+#endif
         return;                                 /* (owed stays: the next tick) */
+    }
     usb_sie_owner = 1;
 #endif
     if (owed & 1u)
@@ -124,6 +155,12 @@ void fm1_timer5_irq(void)
         uart_midi_poll();
 #endif
     owed = 0;
+#if CF_BLE
+    if (cfbl.drain_work) cf_ble_drain();          /* Off: one flag; no radio work in TIMER5 */
+#endif
+#ifdef CFR_TIMER_END
+    CFR_TIMER_END(t0);
+#endif
 }
 extern void isr_timer5(void);
 
@@ -144,6 +181,10 @@ static void fm1_fault(const fm1_crash_t *c)
 {
     char b[12];
     uint32_t t0;
+#ifdef CF_UNIT
+    if (cf_reset_marker != 0)
+        cf_reset_marker = CF_PATH_TAG + CF_PATH_FAULT;  /* (cf_reset_report.h: the next boot reads it) */
+#endif
     fm1_audio_stop();
     lcd_fill(0, 0, 240, 240, UI_CRASH_BG);            /* fixed, outside the palettes */
     draw_text_line(0, 8, 240, &AF_M, "FELUCCA CRASH", UI_CRASH_INK, UI_CRASH_BG, 1);
@@ -259,6 +300,11 @@ static void fm1_main(void)
     panel_init();
     CR_STAGE(BS_SOUNDS);
     felucca_init();
+#if CF_BLE
+    cf_ble_boot();
+    if (cf_ble_will_start())
+        cf_ble_supplies(fm1_ble_power_start()); /* before core 1; no BLE supply change with Off */
+#endif
 #if CR_CPU1
     CR_STAGE(BS_CPU1);                                  /* (a hang here: prev_stage "core 1", the boot guard counts it) */
     cr_dbg.prof_on = 1;                                 /* the ISR's stage profile (cr_cpu1.h) */
@@ -280,8 +326,14 @@ static void fm1_main(void)
 #endif
     CR_STAGE(BS_IRQ);
     timer5_start();
+#if CF_BLE
+    cf_ble_start_boot();                     /* existing core-1 RAM idle; IRQs still off */
+#endif
     fm1_guard_lock_top();
     fm1_irq_enable_all();
+#ifdef CF_FLASH_COOP
+    st_runtime = 1;
+#endif
     fm1_delay_ms(30);
     CR_STAGE(BS_CALIB);
     if ((fm1_in.buttons & FM1_OCT_BOTH) == FM1_OCT_BOTH) {
@@ -296,13 +348,26 @@ static void fm1_main(void)
 
     for (;;) {
         uint32_t m = fm1_ms;
+        CFU_MARK(CFU_HOUSEKEEPING);
         fm1_wdt_feed();
-        usb_retry(fm1_ms);
-#if FELUCCA_UAC
-        if (ua_off_apply(fm1_ms))                       /* Options > USB Record: the host re-reads (a second off
-                                                         * the bus; the setting is saved as any other, cr_settings.c) */
-            ui_message("USB RECONNECTING");
+#if CF_BLE
+        if (cfbl.poll_work) cf_ble_poll();       /* Off and saved: one flag test */
 #endif
+#if CR_USB_HOST
+#ifdef CF_UNIT
+        cf_usb_host_task(m);                           /* Auto also runs while the port is a device */
+#else
+        uh_task(m);
+#endif
+        if (!uh.role)
+#endif
+        {
+            usb_device_retry(fm1_ms);
+#if FELUCCA_UAC
+            if (ua_device_off_apply(fm1_ms))             /* Options > USB Record: reattach after the setting settles */
+                ui_message("USB RECONNECTING");
+#endif
+        }
         if (fm1_ms > BG_SETTLE_MS && bootguard.pending)  /* a crash or hang in the first 30 s counts */
             bootguard_settled(&bootguard);              /* (SAFE MODE stays for this session: cr_safe) */
         {
@@ -334,6 +399,9 @@ static void fm1_main(void)
                     ui.force = 1;
                 }
             } else if (fm1_ms - t0 > 5000u) {
+#ifdef ST_ASYNC
+                st_async_drain();
+#endif
                 fm1_audio_stop();
                 lcd_fill(0, 0, 240, 240, T_BG);
                 draw_text_box(0, 110, 240, &AF_M, "UBOOT", T_THEME, 1);
@@ -350,6 +418,9 @@ static void fm1_main(void)
         if (usb.ota_req) {                              /* M-UPGRADE upgrade command */
             usb.ota_req = 0;
             panic_req = (1u << NTRK) - 1u;               /* every track (bit per track) */
+#ifdef ST_ASYNC
+            st_async_drain();
+#endif
             if (flash_ok)
                 ota_session();                          /* returns only if nothing was committed */
             lcd_fill(0, 0, 240, 240, T_BG);
@@ -357,6 +428,9 @@ static void fm1_main(void)
         }
 #endif
         if (usb.uboot_req) {                            /* SysEx F0 22 24 35 7D F7 from the host */
+#ifdef ST_ASYNC
+            st_async_drain();
+#endif
             fm1_audio_stop();
             lcd_fill(0, 0, 240, 240, T_BG);
             draw_text_box(0, 110, 240, &AF_M, "UBOOT (USB)", T_THEME, 1);
@@ -374,7 +448,9 @@ static void fm1_main(void)
         felucca_dbg.home = ui.home;
         felucca_dbg.stage = BS_LOOP_INPUT;            /* (the first: cr_ui_init, BS_UI_INIT ..) */
         ui_input();
-        settings_poll();                              /* queued settings save: only while stopped */
+        CFU_MARK(CFU_SETTINGS);
+        settings_poll();                              /* queued settings autosave */
+        CFU_MARK(CFU_IDLE);
         felucca_dbg.stage = BS_LOOP_DRAW;
         ui_leds();
 #if BOARD_SMK37
@@ -392,14 +468,21 @@ static void fm1_main(void)
             ed_service();                       /* editor replies without waiting for the next frame */
 #endif
         }
+#ifdef CF_UNIT
+        cf_main_loop_elapsed(m);
+#endif
     }
 }
 
 void fm1_cstart(void)
 {
     uint32_t *s, *d, p3, src, wdt, mode;
+#ifdef CF_UNIT
+    uint32_t previous_marker = cf_reset_take_marker();  /* (.noinit: before anything can write it) */
+#endif
+    int p3_ok;
     fm1_time_init();
-    fm1_reset_reason();
+    p3_ok = fm1_reset_reason();
     p3 = fm1_boot.p3_rst;
     src = fm1_boot.rst_src;
     wdt = fm1_boot.wdt_con;                     /* (as the boot stub armed it, no longer the SPL's: console `boot`) */
@@ -414,6 +497,10 @@ void fm1_cstart(void)
         *d = 0;
     for (d = _pool_start; d < _pool_end; d++)
         *d = 0;
+#if CF_BLE
+    for (d = _ble_bss_start; d < _ble_bss_end; d++)
+        *d = 0;                                /* radio state is never retained across resets */
+#endif
     for (s = _data_load, d = _data_start; d < _data_end; s++, d++)
         *d = *s;
     for (s = _rt_load, d = _rt_start; d < _rt_end; s++, d++)
@@ -425,6 +512,12 @@ void fm1_cstart(void)
     fm1_boot.wdt_con = (uint8_t)wdt;
     cr_safe = mode == BOOT_SAFE;                /* (.bss: set after the clear above) */
     dbg_boot();
+#ifdef CF_UNIT
+    cf_reset_capture(p3, src, p3_ok, previous_marker);
+    cf_reset_marker = CF_PATH_TAG + CF_PATH_RUNNING;
+#else
+    (void)p3_ok;
+#endif
     fm1_main();
     for (;;)
         ;

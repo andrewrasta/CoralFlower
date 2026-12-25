@@ -24,8 +24,10 @@
 #define FELUCCA_CDC 1
 #endif
 #ifndef FELUCCA_UAC
-#define FELUCCA_UAC 0            /* USB audio recording: later (the settings that switch it are not here yet) */
+#define FELUCCA_UAC 1            /* final stereo output to the computer, UAC1 capture; MIDI stays available */
 #endif
+#define UA_CAP_CHANNELS 2u
+#define FX_UA_STAGE 0            /* capture the final mix in audio.c, not ChoralRoot's dry part stems */
 #ifndef FELUCCA_UART
 #define FELUCCA_UART 1
 #endif
@@ -61,12 +63,14 @@ static void cf_boot_note(void);            /* (cf_fx.c) */
 #ifndef FELUCCA_VA
 #define FELUCCA_VA 1
 #endif
-#define FELUCCA_CZ 0             /* no CZ-1: its factory tones carry no licence (docs/PLAN.md) */
+#define FELUCCA_CZ 0             /* no CZ-1: its factory tones carry no licence (docs/PLAN.md); its code left the tree in
+                                  * 0.5.1 with ChoralRoot's unit choralroot.c (GitHub #4) */
 #ifndef FELUCCA_QUAD
 #define FELUCCA_QUAD 0
 #endif
 #ifndef FM6_POLY
-#define FM6_POLY 8
+#define FM6_POLY 12              /* (eng_fm6.c's state is NVOICE voices; voice.c caps parts other than the chords at
+                                  * CF_PART_POLY) */
 #endif
 #define FM6_PLAIN_NAMES 1        /* eng_fm6.c: "PAD", not "FM PAD" (the screens show the engine before the name) */
 #ifndef CR_FX
@@ -76,6 +80,18 @@ static void cf_boot_note(void);            /* (cf_fx.c) */
 #ifndef CR_CPU1
 #define CR_CPU1 1
 #endif
+#ifndef CR_C1_OFF_DEFAULT
+#define CR_C1_OFF_DEFAULT 0      /* cr_cpu1.h: the second core works from power-on (no Options page here) */
+#endif
+#define CR_C1_PARTS (1u << 0)    /* fx.c: core 1 renders the chords alone; core 0 the bass, the LAYER, the drums,
+                                  * the tail, the effects and the master */
+#ifndef CF_CHORD_POLY
+#define CF_FX_PIPE 1             /* cf_fxq.c: the effects chain beside the next block's parts, on core 1 */
+#define CF_CHORD_POLY 12u        /* voice.c: the chords' voices while core 1 renders them, fixed (not by the load):
+                                  * a new chord's notes and the last chord's tails both sound (the owner: "12 на
+                                  * аккордовый слой"); the other parts keep CF_PART_POLY */
+#endif
+#define CF_PART_POLY 8u
 #ifndef CV_ROWS
 #define CV_ROWS 120u             /* gfx.c's canvas: CoralFlower's framebuffer lives in it (cf_fb.c) */
 #endif
@@ -97,6 +113,9 @@ static void cf_boot_note(void);            /* (cf_fx.c) */
 #endif
 
 #define CF_UNIT 1                /* (main.c: CoralFlower's calibration and update hooks) */
+#ifndef CF_EVENT_DIAG
+#define CF_EVENT_DIAG 0          /* opt in for a diagnostic rc; absent from ordinary releases */
+#endif
 
 #if defined(__APPLE__)            /* the host syntax check only: Mach-O has no ELF sections (.noinit, .pool) */
 #define __attribute__(x)
@@ -105,6 +124,8 @@ static void cf_boot_note(void);            /* (cf_fx.c) */
 /* ------------------------------------------------------------- HAL --- */
 #include <stdint.h>
 #include "fm1_time.h"
+#define CFR_CLOCK() fm1_ticks_inlined()
+#include "cf_render_diag.h"
 #include "fm1_sys.h"
 #include "fm1_irq.h"
 #include "fm1_guard.h"
@@ -131,6 +152,8 @@ static void cf_boot_note(void);            /* (cf_fx.c) */
 
 /* ----------------------------------------------------------- sound --- */
 #include "core.h"
+#define CFD_TICKS() fm1_ticks_inlined()
+#include "cf_diag.c"
 #include "engines.c"
 #include "params.c"
 #include "mod.c"
@@ -149,6 +172,11 @@ static void cf_fx_chain(int32_t *l, int32_t *r, uint32_t n);
 #include "cf_fx.c"                        /* the effects chain (cr_fx.c's delay, reverb and chorus in it) */
 
 /* ------------------------------------------------------------ MIDI --- */
+#ifndef CR_USB_HOST
+#define CR_USB_HOST 1             /* automatic, receive-only host; loaders retain usb.c's default 0 */
+#endif
+#include "cf_usb_host.h"
+#define UH_ABORT() cf_usb_host_abort()
 #include "usb.c"
 #if FELUCCA_UART
 #include "midi_uart.c"
@@ -159,27 +187,35 @@ static void cf_fx_chain(int32_t *l, int32_t *r, uint32_t n);
 #include "cf_chord.c"
 #include "cf_play.c"
 #include "cf_out.c"
-static void mix_block(int32_t *out, uint32_t n)
-{
-    CR_PROF_START();
-    cf_audio_block(n);
-    fx_mix_block(out, n);
-    cf_click_mix(out, n);
-    CR_PROF(CRP_MASTER);
-}
+#include "cf_fxq.c"                       /* mix_block: the player, the mix, the effects one block behind */
 #include "audio.c"
 
 /* -------------------------------------------------------------- UI --- */
 #include "panel.c"
 #if FELUCCA_FLASH
 #include "fm1_flash.h"
+#define ST_ASYNC 1
+/* Autosaves advance one bounded NOR slice from the main loop. UCUN can select
+ * the blocking writer after three consecutive failed cooperative commands. */
+#ifndef CF_FLASH_COOP_ENABLE
+#define CF_FLASH_COOP_ENABLE 1
+#endif
+#if CF_FLASH_COOP_ENABLE
+#define CF_FLASH_COOP 1
+#endif
+#include "fm1_flash_coop.h"
+static void cf_flash_input(void);
+static int cfs_sounding(void);
+#define ST_FLASH_PUMP() cf_flash_input()
+#define ST_FLASH_SILENT() (!cfs_sounding())
 #include "storage_hw.c"
 #include "storage.c"
 #endif
 #include "cr_bank.c"             /* upreset.c (32 user sounds, fm6_bank.c), the pools per engine */
 #include "flora/flora_canvas.c"
 #include "flora/flora.c"
-#define CF_PUMP() cf_ui_pump()
+/* Keep autosave progressing during long draws too; no full UI reentry. */
+#define CF_PUMP() do { cf_ui_pump(); st_async_poll(); } while (0)
 static void cf_ui_pump(void);
 #include "cf_fb.c"
 #include "cf_sound.c"
@@ -192,6 +228,7 @@ static void cf_ui_pump(void);
 #include "fm6_store.c"
 #include "cf_backup.c"                     /* backup / restore over SysEx (after usb.c, the stores, cf_ui.c, cf_settings.c) */
 #include "cf_shim.c"
+#include "cf_usb_host.c"
 
 /* ----------------------------------------------------------- update --- */
 #if FELUCCA_OTA

@@ -11,8 +11,9 @@
  * FELUCCA_CDC=1 adds a CDC-ACM serial function (IAD composite: EP2 notify,
  * EP3 bulk data) for the console in console.c.
  * FELUCCA_UAC=1 adds Melodee's USB audio recording (usb_audio.c,
- * docs/USB-AUDIO.md): one UAC1 function, the six-channel input device
- * "ChoralRoot In" (EP2 IN: the master, CHORD and BASS, each a stereo pair),
+ * docs/USB-AUDIO.md): one UAC1 capture function on EP2 IN. CoralFlower selects
+ * UA_CAP_CHANNELS=2 for the final master L/R; legacy builds default to six
+ * channels (master, CHORD and BASS, each a stereo pair),
  * 44.1 kHz, or 48 kHz when the host asks and Options > USB Rate offers it
  * (0.19, usb_audio_stream.c: after SLOOP 2.5 / Felucca 1.1.5); Melodee's playback function is not there. Its endpoint is served
  * from the TIMER5 ISR by elapsed time (ua_service, main.c), nested in the
@@ -22,7 +23,17 @@
  * IN: a build with both presents the console only when USB Record is Off and
  * in SAFE MODE (usb_cdc_on, decided at usb_start), the recording otherwise.
  * The update loader leaves both off: MIDI only. */
+#ifdef CF_UNIT
+#include "cf_ble.h"          /* transport declarations before MIDI output and the UI */
+#endif
 #include "../hal/fm1_usb.h"   /* registers; relative, so the loader and the host tests find it too */
+#ifndef CR_USB_HOST
+#define CR_USB_HOST 0                                   /* CoralFlower opts in; other units stay Device only */
+#endif
+#ifdef FELUCCA_LOADER
+#undef CR_USB_HOST
+#define CR_USB_HOST 0                                   /* rescue/update never becomes a host */
+#endif
 #ifndef FELUCCA_CDC
 #define FELUCCA_CDC 0
 #endif
@@ -63,6 +74,11 @@ static struct {
     uint32_t resets, setups, rx_pkts, tx_pkts, sof_seen, timeouts, no_sof;
     uint32_t suspends, max_gap, retries, frame_stalls;   /* diagnostics: suspend events, longest run of polls without SOF */
     uint16_t frame, frame_same;  /* last SOF frame number and how long it has not moved (x 10 ms) */
+#ifndef FELUCCA_LOADER
+    volatile uint8_t computer_seen;
+    uint8_t frame_valid, frame_tick;
+    uint32_t suspend_ms;
+#endif
     uint8_t detached;            /* usb_detach() was called: no retry */
     volatile uint8_t suspended;  /* bus idle > 3 ms (unplugged or host asleep): the UI hides "USB" */
     uint8_t last_setup[8];
@@ -110,12 +126,20 @@ static volatile uint8_t sx_watch;
 #define MQ 64u
 static uint32_t midi_in_q[MQ], midi_out_q[MQ];
 static uint32_t midi_in_ms[MQ];
-static uint8_t midi_in_source[MQ];                    /* 1 USB, 2 TRS */
+static uint8_t midi_in_source[MQ];                    /* 1 USB, 2 TRS, 3 Bluetooth */
 static volatile uint32_t fm1_ms;                    /* also declared by core.h; parser-only host tests */
 static volatile uint32_t mi_w, mi_r, mo_w, mo_r;
 static volatile uint8_t midi_in_overflow;               /* audio ISR discards a broken stream and releases notes */
+#ifndef FELUCCA_LOADER
+static volatile uint8_t usb_midi_lost;                  /* audio ISR releases external notes on host session loss */
+static volatile uint8_t ble_midi_lost;                  /* Bluetooth loss releases only that source */
+#endif
 
+#ifdef FELUCCA_LOADER
 static int midi_enqueue(uint32_t pkt, uint32_t source)
+#else
+static int midi_enqueue_at(uint32_t pkt, uint32_t source, uint32_t ms)
+#endif
 {
     uint32_t at = mi_w % MQ;
     if (midi_in_overflow)
@@ -125,15 +149,29 @@ static int midi_enqueue(uint32_t pkt, uint32_t source)
         return 0;
     }
     midi_in_q[at] = pkt;
+#ifdef FELUCCA_LOADER
     midi_in_ms[at] = fm1_ms;
+#else
+    midi_in_ms[at] = ms;
+#endif
     midi_in_source[at] = (uint8_t)source;
     RING_PUBLISH();
     mi_w++;
     return 1;
 }
 
+#ifndef FELUCCA_LOADER
+static int midi_enqueue(uint32_t pkt, uint32_t source)
+{
+    return midi_enqueue_at(pkt, source, fm1_ms);
+}
+#endif
+
 static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 {
+#if CF_BLE
+    cf_ble_emit(pkt);                             /* independent of the USB cable and its port role */
+#endif
     if (usb.config && mo_w - mo_r < MQ) {
         midi_out_q[mo_w % MQ] = pkt;
         RING_PUBLISH();
@@ -158,10 +196,18 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
  * a host that cached one reads the other when the option changes */
 #include "usb_audio_stream.c"
 #define CFG_LEN 211
+#if UA_CAP_CHANNELS == 2u
+/* Distinct from ChoralRoot's six-channel descriptors: hosts cache by version. */
+#define UA_BCD_DEVICE 0x0400u
+#define UA_BCD_DEVICE44 0x0401u
+#else
+#define UA_BCD_DEVICE 0x0323u
+#define UA_BCD_DEVICE44 0x0322u
+#endif
 static const uint8_t DEV_DESC[18] = {18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x09, 0x12, FELUCCA_USB_PID & 0xFF,
-                                     FELUCCA_USB_PID >> 8, 0x23, 0x03, 1, 2, 0, 1};   /* misc/IAD, 3.23 */
+                                     FELUCCA_USB_PID >> 8, UA_BCD_DEVICE & 0xFF, UA_BCD_DEVICE >> 8, 1, 2, 0, 1};
 static const uint8_t DEV_DESC44[18] = {18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x09, 0x12, FELUCCA_USB_PID & 0xFF,
-                                       FELUCCA_USB_PID >> 8, 0x22, 0x03, 1, 2, 0, 1};  /* 3.22: 44.1 kHz only (0.18's) */
+                                       FELUCCA_USB_PID >> 8, UA_BCD_DEVICE44 & 0xFF, UA_BCD_DEVICE44 >> 8, 1, 2, 0, 1};
 static const uint8_t CFG_DESC[] = {
     9, 2, CFG_LEN & 0xFF, CFG_LEN >> 8, 4, 1, 0, 0x80, 50,   /* 211 bytes, four interfaces */
     8, 0x0B, 0, 2, 1, 1, 0, 0,                          /* IAD: MIDI (IF 0-1) */
@@ -308,10 +354,14 @@ static int get_desc(uint32_t wvalue, const uint8_t **d, uint16_t *l)
 }
 #else
 /* the device's strings: 1 the maker, 2 the product (the MIDI port's name: tools/fm1_install.py and web/fm1ota.js
- * match "FM-1"; 16 characters at most: usb_str), 3 the recording device, 4..9 its channel names
+ * match "FM-1"; 16 characters at most: usb_str), 3 the recording device, 4..5 its stereo channel names (4..9 in legacy builds)
  * (usb_audio_desc.h). Built from ASCII into usb_str on request (one control transfer at a time) */
 static const char *const USB_STRS[] = {0, "CoralFlower", "CoralFlower FM-1", "CoralFlower In",
-                                       "Master L", "Master R", "Chord L", "Chord R", "Bass L", "Bass R"};
+                                       "Master L", "Master R"
+#if !FELUCCA_UAC || UA_CAP_CHANNELS != 2u
+                                       , "Chord L", "Chord R", "Bass L", "Bass R"
+#endif
+};
 #define USB_NSTR (FELUCCA_UAC ? sizeof USB_STRS / sizeof USB_STRS[0] : 3u)
 static uint8_t usb_str[2 + 2 * 16];
 
@@ -328,7 +378,7 @@ static int get_desc(uint32_t wvalue, const uint8_t **d, uint16_t *l)
         }
 #endif
 #if FELUCCA_UAC
-        if (ua_dev44) {                                 /* Options > USB Rate 44.1 kHz: 0.18's device, 3.22 */
+        if (ua_dev44) {                                 /* the separately cached single-rate configuration */
             *d = DEV_DESC44;
             *l = sizeof DEV_DESC44;
             return 1;
@@ -550,6 +600,8 @@ static USB_COLD void ep0_service(void)
             goto ack;
         goto stall;
     }
+    if (sie_rd(S_COUNT0) != 8u)                          /* a SETUP is exactly 8 bytes; never parse stale tail data */
+        goto stall;
 #endif
     for (i = 0; i < 8u; i++)
         s[i] = ep0buf[i];
@@ -586,6 +638,10 @@ static USB_COLD void ep0_service(void)
         goto stall;
     }
     case 0x0009:                                        /* SET_CONFIGURATION: 0 or 1 only */
+#if FELUCCA_UAC
+        if (s[3] || s[4] || s[5] || wlength)
+            goto stall;
+#endif
         if (s[2] > 1u)
             goto stall;
 #if FELUCCA_UAC
@@ -620,7 +676,7 @@ static USB_COLD void ep0_service(void)
         goto stall;
     case 0x810A:
 #if FELUCCA_UAC
-        if (wvalue || s[5] || s[4] >= ua_nif || !usb.config)
+        if (wvalue || s[5] || s[4] >= ua_nif || !usb.config || wlength != 1u)
             goto stall;
         if (s[4] == ua_if_cap) {
             e0_send(&ua.cap_alt, 1, wlength);
@@ -778,6 +834,12 @@ static void midi_in_event(uint32_t pkt)
         midi_enqueue(0xFu | st << 8, 1u);
         return;
     }
+#ifndef FELUCCA_LOADER                         /* playback only; keep the shared update loader byte-identical */
+    if (cin == 3u && st == 0xF2u && !(pkt & 0x80800000u)) {
+        midi_enqueue(pkt, 1u);                         /* Song Position Pointer: two 7-bit data bytes */
+        return;
+    }
+#endif
     if (cin >= 8u && cin <= 0xEu && (st >> 4) == cin && !((pkt >> 16) & 0x80u) &&
         ((cin == 0xCu || cin == 0xDu) || !(pkt & 0x80000000u))) {
         midi_enqueue(pkt, 1u);
@@ -999,15 +1061,28 @@ static USB_OUTLINE void ep3_tx(void)                                /* <= 63 byt
 #endif
 
 
+#define UA_REPLUG_QUIET 1500u
+static void usb_suspend(void)
+{
+#if CR_USB_HOST
+    if (!usb.suspended) usb.suspend_ms = fm1_ms;
+#endif
+    usb.suspended = 1;
+}
+
 static USB_COLD void usb_bus_reset(void)
 {
 #if FELUCCA_UAC
     ua_hw_stop();
 #endif
     usb.resets++;
+#if CR_USB_HOST
+    usb.computer_seen = 1;
+#endif
     sie_wr(S_FADDR, 0);
     usb.config = 0;
     usb.suspended = 0;
+    usb.frame_same = 0;
     mo_r = mo_w;                                    /* nothing stale for the next host */
     usb.sx_on = 0;
 #if FELUCCA_OTA
@@ -1029,9 +1104,17 @@ static USB_COLD void usb_bus_reset(void)
     sie_wr(S_INTRRX1E, 0);
 }
 
+#include "usb_host.c"                                   /* receive-only MIDI Host; main owns discovery, TIMER5 input */
+
 static USB_OUTLINE void usb_poll(void)                  /* TIMER5 ISR, 2 kHz */
 {
     uint32_t iu, it, ir;
+#if CR_USB_HOST
+    if (uh.run) {
+        uh_poll();
+        return;
+    }
+#endif
     if (!usb.up)
         return;
     if (fm1_usb_sof_take()) {                           /* SOF pending: NOT a reliable "host is there" */
@@ -1041,21 +1124,35 @@ static USB_OUTLINE void usb_poll(void)                  /* TIMER5 ISR, 2 kHz */
     } else if (++usb.no_sof > usb.max_gap) {
         usb.max_gap = usb.no_sof;
     }
-    if (usb.config) {                                   /* the frame number only advances with a real host */
+    /* The frame number advances only with a real computer. Auto also needs
+     * this evidence before SET_CONFIGURATION; a pending SOF bit is not enough. */
+#if CR_USB_HOST
+    if (++usb.frame_tick >= 20u) {
+        usb.frame_tick = 0;
+#else
+    if (usb.config) {
         static uint32_t tick;
-        if (++tick >= 20u) {                            /* every 20 polls = 10 ms */
-            uint16_t f;
+        if (++tick >= 20u) {
             tick = 0;
-            f = (uint16_t)(sie_rd(S_FRAME1) | (sie_rd(S_FRAME2) & 7u) << 8);
+#endif
+            uint16_t f = (uint16_t)(sie_rd(S_FRAME1) | (sie_rd(S_FRAME2) & 7u) << 8);
+#if CR_USB_HOST
+            if (!usb.timeouts && usb.frame_valid && f != usb.frame) {
+                usb.computer_seen = 1;
+#else
             if (f != usb.frame) {
-                usb.frame = f;
+#endif
                 usb.frame_same = 0;
                 usb.suspended = 0;
-            } else if (++usb.frame_same >= 10u && !usb.suspended) {   /* 100 ms frozen: unplugged / host asleep */
-                usb.suspended = 1;
-                usb.frame_stalls++;
+            } else if (usb.frame_same < 10u && ++usb.frame_same == 10u) {
+                if (!usb.suspended) { usb_suspend(); usb.frame_stalls++; }
             }
+            usb.frame = f;
+#if CR_USB_HOST
+            usb.frame_valid = (uint8_t)!usb.timeouts;
+#else
         }
+#endif
     }
     iu = sie_rd(S_INTRUSB);
 #ifdef FELUCCA_LOADER
@@ -1067,10 +1164,12 @@ static USB_OUTLINE void usb_poll(void)                  /* TIMER5 ISR, 2 kHz */
 #endif
     if (iu & 0x01u) {                                   /* suspend: the bus went idle */
         usb.suspends++;
-        usb.suspended = 1;
+        usb_suspend();
     }
-    if (iu & 0x02u)                                     /* resume */
+    if (iu & 0x02u) {                                   /* resume */
         usb.suspended = 0;
+        usb.frame_same = 0;
+    }
     if (iu & 0x04u)                                     /* bus reset */
         usb_bus_reset();
     if (it & 0x01u)
@@ -1100,6 +1199,18 @@ static USB_OUTLINE void usb_poll(void)                  /* TIMER5 ISR, 2 kHz */
 
 static void usb_start(void)                             /* boot, or main-loop retry while usb.up == 0 */
 {
+#if CR_USB_HOST
+    usb.computer_seen = usb.frame_valid = usb.frame_tick = 0;
+    usb.frame_same = 0;
+    usb.suspended = 0;
+    uh.device_wait = 0;
+    if (uh.mode == CF_USB_AUTO && uh.auto_state == UH_AUTO_DEVICE) {
+        uh.window_ms = fm1_ms;
+        if (!uh.window_len) uh.window_len = 2500u;
+        uh.device_windows++;
+        uh.device_started = 1;
+    }
+#endif
 #if FELUCCA_UAC
 #if FELUCCA_CDC
     usb_cdc_on = (uint8_t)((ua_off & UA_OFF_IN) || UAC_BLOCKED());
@@ -1126,7 +1237,7 @@ static void usb_start(void)                             /* boot, or main-loop re
 /* Powered on without a cable, the SIE does not answer and usb_start leaves
  * USB off: retry once a second from the main loop so a cable plugged in
  * later still enumerates. */
-static void usb_retry(uint32_t now_ms)
+static void usb_device_retry(uint32_t now_ms)            /* caller has already checked the port role */
 {
 #ifdef FELUCCA_LOADER
     static uint32_t t;
@@ -1134,18 +1245,45 @@ static void usb_retry(uint32_t now_ms)
         return;
     t = now_ms;
 #else
-    if (usb.up || usb.detached || now_ms - usb.retry_ms < 1000u)
-        return;
+    if (usb.up || usb.detached) return;
+#if CR_USB_HOST
+    if (uh.mode == CF_USB_AUTO && uh.auto_state == UH_AUTO_DEVICE) {
+        if (uh.device_wait && now_ms - usb.retry_ms < 1000u) return;
+        if (uh.device_started) return;                  /* even a dead SIE gets one try per window */
+    } else
+#endif
+    if (now_ms - usb.retry_ms < 1000u) return;
     usb.retry_ms = now_ms;
 #endif
     usb.retries++;
     usb_start();
 }
 
+/* Other callers retain the role guard; main checks once for all device work. */
+static void usb_retry(uint32_t now_ms)
+{
+#if CR_USB_HOST
+    if (uh.role) return;
+#endif
+    usb_device_retry(now_ms);
+}
+
 static void usb_detach(void)
 {
     usb.detached = 1;
     usb.up = 0;
+#if CR_USB_HOST
+    uh_session_end();
+    if (uh.on)
+        uh_host_down();
+    uh.on = uh.want = 0;
+#endif
+    RING_PUBLISH();
+#if FELUCCA_UAC
+    ua_hw_stop();
+    usb.config = 0;
+    usb.suspended = 0;
+#endif
     fm1_usb_off();
 }
 
@@ -1154,14 +1292,28 @@ static void usb_detach(void)
  * configuration afresh. usb.up = 0 first: TIMER5 (usb_poll, ua_service) leaves the SIE to this context. */
 static void usb_replug(uint32_t now_ms)
 {
+#if CR_USB_HOST
+    if (uh.on || uh.want)
+        return;                                        /* device preferences cannot disturb host enumeration/DMA */
+#endif
     if (usb.detached)
         return;
     usb.up = 0;
     RING_PUBLISH();
+    ua_hw_stop();
     usb.config = 0;
     usb.suspended = 0;
     fm1_usb_off();
     usb.retry_ms = now_ms;
+#if CR_USB_HOST
+    /* A deliberate descriptor change is a new device window after the usual
+     * one-second detach. Keep the cycle from stealing that reattach. */
+    uh.device_started = 0;
+    uh.device_wait = 1;
+    usb.computer_seen = 0;
+    uh.window_len = 1500u;
+    uh.auto_state = UH_AUTO_DEVICE;
+#endif
 #if FELUCCA_CDC
     cdc.dtr = 0;                                        /* the console stops writing */
     cdc.rx_pend = 0;
@@ -1177,7 +1329,6 @@ static void usb_replug(uint32_t now_ms)
  * ever; the update itself runs in ota_session, which never returns here). And
  * never for nothing: with the console presented (USB Record Off, SAFE MODE) the rate option changes no byte the
  * host is given, so it is taken without leaving the bus */
-#define UA_REPLUG_QUIET 1500u
 static uint32_t ua_replugs;                             /* replugs made for an option (diagnostics, the tests) */
 static uint8_t ua_off_shown(uint8_t off)                /* what of ua_off the host can see */
 {
@@ -1193,7 +1344,7 @@ static void ua_off_set(uint32_t bit, int on, uint32_t now_ms)
     }
 }
 
-static int ua_off_apply(uint32_t now_ms)
+static int ua_device_off_apply(uint32_t now_ms)          /* caller has already checked the port role */
 {
     if (ua_off_want == ua_off || now_ms - ua_off_ms < 600u)
         return 0;
@@ -1209,6 +1360,14 @@ static int ua_off_apply(uint32_t now_ms)
     usb_replug(now_ms);
     ua_replugs++;
     return 1;
+}
+
+static int ua_off_apply(uint32_t now_ms)
+{
+#if CR_USB_HOST
+    if (uh.role) return 0;
+#endif
+    return ua_device_off_apply(now_ms);
 }
 
 /* TIMER5 (main.c), every 250 us at most and nested in the render too: the isochronous endpoint */

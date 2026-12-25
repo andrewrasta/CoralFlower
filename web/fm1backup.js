@@ -10,9 +10,9 @@
 //               CZ-1 banks A..H, 22 the FM TONE patches (0.14), 40..49 loop slots (no samples: the
 //               all-synth firmware has no SAMPLE engine; ChoralRoot 0.1 archives with 32 33 restore without them)
 //   CoralFlower 6 7 user sound banks, 8 the FM6 bank, 9 the VA patches, 10 11 the FM6 patches (ChoralRoot's ids and
-//               formats: the sounds go both ways), 30 its settings, 31 its loop, 50..55 its sequencer's patterns and
+//               formats: the sounds go both ways), 30 its settings, 31 its loop, 50..55 and 68 its sequencer's patterns and
 //               song (0.3.1: the six parts of one store; ids of its own: a ChoralRoot record never lands in them;
-//               ChoralRoot's 1 and 40..49 are reported skipped there, and CoralFlower's 30 31 50..55 on ChoralRoot)
+//               ChoralRoot's 1 and 40..49 are reported skipped there, and CoralFlower's 30 31 50..55 68 on ChoralRoot)
 // so a Felucca archive restores its settings, banks and FM6 bank on ChoralRoot (its samples are reported skipped), and
 // a ChoralRoot archive those (its settings record cut back to Felucca's) on Felucca; the rest stays in the file.
 export const BACKUP_IDS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 32, 33, 34];   // Felucca's archive (8: the FM6 patch bank)
@@ -23,7 +23,7 @@ export const CR_CZ_BANK_IDS = Array.from({ length: 8 }, (_, k) => 14 + k);
 export const CR_BACKUP_IDS = [1, 6, 7, 8, 9, 10, 11, 12, 13, ...CR_CZ_BANK_IDS, 22, ...CR_LOOP_IDS];  // ChoralRoot's (9:
                                          // the VA patches, 10 11: the FM6 patches, 12 13: the CZ-1 tones, 14..21: the
                                          // CZ-1 banks, 22: the FM TONE patches, 40..49: loops)
-export const CF_SEQ_IDS = [50, 51, 52, 53, 54, 55];
+export const CF_SEQ_IDS = [50, 51, 52, 53, 54, 55, 68];
 export const CF_EDIT_IDS = [56, 57, 58];          // the chord, bass and LAYER sounds' unsaved edits (0.4.2)
 export const CF_PSND_ID = 59;                     // the patterns' own sounds (0.5)
 export const CF_TWK_IDS = [60, 61, 62, 63, 64, 65, 66, 67];   // the tweaked pattern sounds (0.5)
@@ -195,7 +195,9 @@ export async function restoreBackup(request, file, onProgress = () => {}, opts =
       catch (e) { if (e.rc !== 3 || i >= busyTries) throw e; if (opts.onBusy) opts.onBusy(); await bkSleep(1000); }
     }
   };
-  const put = async (args) => { const a = await ask([BACKUP_CMD.PUT, args]); bkCheck(a[2]); return a; };
+  const put = async (args, o) => { const a = await ask([BACKUP_CMD.PUT, args], o); bkCheck(a[2]); return a; };
+  // The commit writes the flash between audio halves, 32 bytes a step: a 3840-byte object takes about 10 s.
+  const COMMIT = { timeout: 30000 };
   // Restore the live music last, the settings before it. Objects commit one by one; a disconnect can leave a partial restore.
   const order = [...plan.filter((o) => o.id > 1), ...plan.filter((o) => o.id === 1), ...plan.filter((o) => o.id === 0)];
   for (const o of order) {
@@ -222,10 +224,12 @@ export async function restoreBackup(request, file, onProgress = () => {}, opts =
           await put([1, o.id, ...bkU32(off), ...bkPack(chunk)]);
           done += chunk.length; onProgress(done, total);
         }
-        await retry(() => put([2, o.id]));
+        await retry(() => put([2, o.id], COMMIT));
       } catch (e) {
         await put([3, o.id]).catch(() => {});
-        if (o.converted && e.rc === 2) { skipped.push(o.id); continue; }   // another firmware's settings: best effort
+        // another firmware's settings: best effort; CoralFlower's 31 too: since 0.6 it holds the rhythm machine's
+        // record, which 0.5 refuses (rc 2), and the patterns after it must still go back (the owner's pick, 0.6)
+        if ((o.converted || o.id === 31) && e.rc === 2) { skipped.push(o.id); continue; }
         throw e;
       }
     }

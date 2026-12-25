@@ -56,6 +56,11 @@ static int web_fflush(FILE *f) { return f == WEB_FLASH_F ? 0 : fflush(f); }
 #define fseek web_fseek
 #define fflush web_fflush
 
+/* the second core's share of a block (cr_cpu1.h's stub, fx.c mix_parts_split): its job and what core 0 renders
+ * meanwhile, so perf can tell the device's block (core 1 runs beside core 0) from the sum of the work */
+static uint64_t (*emu_split_clock)(void);
+static uint64_t emu_split_c1, emu_split_c0, emu_split_reads, emu_split_job, emu_split_end;
+static void (*emu_split_shift)(int64_t d);        /* CF_LOADMODEL: move the ISR's clock (split_shift) */
 #include "../emu_fw.c"
 
 #undef fopen
@@ -90,8 +95,15 @@ static uint64_t perf_instr(void)
 #else
 static uint64_t perf_instr(void) { return 0; }
 #endif
+static void split_shift(int64_t d)               /* (cr_cpu1.h's stub: core 1's job beside core 0, not in its time) */
+{
+    if (emu_model_instr && emu_in_audio)
+        emu_model_i0 += (uint64_t)d;
+}
 void web_load_model(uint32_t milli)              /* cf_headless CF_LOADMODEL: the ISR's clock (emu_hal_fw.h) */
 {
+    emu_split_shift = milli ? split_shift : 0;
+    emu_split_clock = milli ? perf_instr : emu_split_clock;   /* (the split's clock: the model needs it, perf or not) */
     uint64_t a, b, lo = ~(uint64_t)0;
     uint32_t k, r;
     for (r = 0; r < 8u; r++) {                    /* a read's own cost: the least of a few runs */
@@ -106,14 +118,34 @@ void web_load_model(uint32_t milli)              /* cf_headless CF_LOADMODEL: th
     emu_model_instr = milli ? perf_instr : 0;
 }
 uint8_t web_perf_on;
-static uint64_t perf_n, perf_sum, perf_max, perf_over70;
-void web_perf_reset(void) { perf_n = perf_sum = perf_max = perf_over70 = 0; web_perf_on = 1; }
+static uint64_t perf_n, perf_sum, perf_max, perf_over70, perf_dsum, perf_dmax, perf_ovh, perf_c1sum, perf_c1max;
+void web_perf_reset(void)
+{
+    uint64_t a, b, lo = ~(uint64_t)0;
+    uint32_t k, r;
+    for (r = 0; r < 8u; r++) {                    /* a read's own cost, as web_load_model */
+        a = perf_instr();
+        for (k = 0; k < 64u; k++)
+            perf_instr();
+        b = perf_instr();
+        lo = (b - a) / 65u < lo ? (b - a) / 65u : lo;
+    }
+    perf_ovh = lo;
+    perf_n = perf_sum = perf_max = perf_over70 = perf_dsum = perf_dmax = perf_c1sum = perf_c1max = 0;
+    web_perf_on = 1;
+    emu_split_clock = perf_instr;
+}
 void web_perf_print(const char *label)
 {
     double full = 5882.0 * EMU_BLOCK;
-    printf("perf %s: %llu blocks, device estimate avg %.1f %%, max %.1f %%, blocks over 70 %%: %llu\n", label,
+    printf("perf %s: %llu blocks, device estimate avg %.1f %%, max %.1f %%, blocks over 70 %%: %llu", label,
            (unsigned long long)perf_n, perf_n ? 100.0 * (double)perf_sum / (double)perf_n / full : 0.0,
            100.0 * (double)perf_max / full, (unsigned long long)perf_over70);
+    if (perf_dsum != perf_sum)                    /* (core 1 worked: the block as core 0 lives it) */
+        printf("; with core 1 beside: avg %.1f %%, max %.1f %%; core 1's job avg %.1f %%, max %.1f %%", perf_n ? 100.0 *
+               (double)perf_dsum / (double)perf_n / full : 0.0, 100.0 * (double)perf_dmax / full, perf_n ? 100.0 *
+               (double)perf_c1sum / (double)perf_n / full : 0.0, 100.0 * (double)perf_c1max / full);
+    printf("\n");
 }
 
 static void run_ms(void)                          /* one millisecond of emu.c's headless loop (bench) */
@@ -130,16 +162,29 @@ static void run_ms(void)                          /* one millisecond of emu.c's 
         int16_t blk[EMU_BLOCK * 2];
         uint32_t k;
         if (web_perf_on) {
-            uint64_t c0 = emu_model_calls, i0 = perf_instr(), di;
+            uint64_t c0 = emu_model_calls, i0 = perf_instr(), di, dd, s1 = emu_split_c1, s0 = emu_split_c0, j1, j0,
+                     r0 = emu_split_reads;
             emu_fw_audio(blk, EMU_BLOCK);
             di = perf_instr() - i0;
+            r0 = (emu_split_reads - r0) * perf_ovh;     /* (the split's own clock reads out) */
+            di = di > r0 ? di - r0 : 0u;
             if (emu_model_instr) {                /* (CF_LOADMODEL: the clock's own reads out) */
                 uint64_t own = (emu_model_calls - c0 + 1u) * emu_model_ovh;
                 di = di > own ? di - own : 0u;
             }
+            j1 = emu_split_c1 - s1;               /* core 1's job runs beside core 0's own parts: the block is the
+                                                   * rest plus the longer of the two */
+            j0 = emu_split_c0 - s0;
+            j1 = j1 > perf_ovh ? j1 - perf_ovh : 0u;
+            j0 = j0 > perf_ovh ? j0 - perf_ovh : 0u;
+            dd = di > j1 ? di - j1 + (j1 > j0 ? j1 - j0 : 0u) : di;
             perf_n++;
             perf_sum += di;
             perf_max = di > perf_max ? di : perf_max;
+            perf_dsum += dd;
+            perf_c1sum += j1;
+            perf_c1max = j1 > perf_c1max ? j1 : perf_c1max;
+            perf_dmax = dd > perf_dmax ? dd : perf_dmax;
             perf_over70 += di > (uint64_t)(0.7 * 5882.0 * EMU_BLOCK);
         } else {
             emu_fw_audio(blk, EMU_BLOCK);
@@ -154,6 +199,26 @@ static void run_ms(void)                          /* one millisecond of emu.c's 
 }
 
 static float out_l[1024], out_r[1024];
+/* a backup's objects into the flash (cf_headless "restore FILE": records of id, length, data, little-endian u32s),
+ * as the device's restore writes them; a run's flash image then holds the user's patterns and sounds */
+WEB_EXPORT int web_restore(const uint8_t *b, uint32_t len)
+{
+    uint32_t off = 0, n = 0;
+    while (off + 8u <= len) {
+        uint32_t id = b[off] | b[off + 1] << 8 | b[off + 2] << 16 | (uint32_t)b[off + 3] << 24;
+        uint32_t sz = b[off + 4] | b[off + 5] << 8 | b[off + 6] << 16 | (uint32_t)b[off + 7] << 24;
+        off += 8u;
+        if (off + sz > len)
+            return -1;
+        /* Use the firmware's explicit ID map, including the seventh pattern chunk. */
+        uint32_t ob = crb_obj(id);
+        if (sz && st_put(ob, b + off, sz, ST_WHOLE))
+            return -2 - (int)id * 100;
+        off += sz;
+        n++;
+    }
+    return (int)n;
+}
 WEB_EXPORT float *web_out_l(void) { return out_l; }
 WEB_EXPORT float *web_out_r(void) { return out_r; }
 

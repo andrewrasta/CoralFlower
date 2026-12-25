@@ -54,17 +54,17 @@ static struct {
     uint32_t armed_frame;
     uint32_t arm_last, arm_gap_max, arm_gap[3];       /* arm to arm (TIMER4 ticks): the longest; < 1.2, < 2.5, more ms */
     uint32_t open_at, open_ms, opens;                 /* the stream: opened at (fm1_ms), ms open in all, times opened */
-    uint32_t arm_calls;                               /* ungated arm checks (main.c ua_service_paced) */
+    uint32_t arm_calls;                               /* extra arm checks between full services */
     uint32_t take_bin[6], first_take_ms, first_take_max, open_close_ms, holds;   /* the host's takes after an
                                                  * open (50 ms bins); its first take; open to close; reads stopped */
-    uint32_t pk528, pk540, pk_other, pk_other_last;   /* packets armed by size (44, 45 frames; anything else) */
+    uint32_t pk528, pk540, pk_other, pk_other_last;   /* legacy field names: 44/45-frame packets at the selected channel count */
     uint32_t frames_open, frames_last_open;           /* frames sent in this open / the last whole one */
     uint32_t isr_busy, t5_busy;                       /* skipped: the SIE was in another context's sequence */
     uint32_t stalls, log_n, ovr_seen;                 /* EP0 requests stalled; events logged; overruns logged */
     uint32_t log[16][2];                              /* the last 16 events: fm1_ms, what (UA_EV_*) */
     /* 0.19, 48 kHz (cr_backup.c's USB command, 79): packets armed at 48 kHz by size (48 frames; 47, 49: the drift),
      * and the rate of the last whole open (1 = 48 kHz): what ua_frames_last_open is measured against */
-    uint32_t pk576, pk564, pk588, rate_last_open;
+    uint32_t pk576, pk564, pk588, rate_last_open; /* legacy field names: 48/47/49-frame packets, respectively */
     uint32_t rate_refused;                      /* SET_CURs for 48 kHz while it is not offered (UA_OFF_48) */
 } ua_dbg;
 /* an event: a SETUP (bmRequestType | bRequest << 8 | wValue low << 16 | wIndex low << 24, the stalled ones repeated
@@ -79,7 +79,7 @@ static void ua_log(uint32_t ms, uint32_t what)
 /* CFG_DESC without the recording when ua_off has it (MIDI only: a build without the console). The AC header's
  * streaming interface list is kept as it is (the function goes whole); an absent stream gets UA_NO_IF.
  * UA_OFF_48 (Options > USB Rate 44.1 kHz): the streaming interface as 0.18 had it, byte for byte: the type I format
- * with one sampling frequency (11 bytes for the 14) and the endpoint's wMaxPacketSize 640 (UA_EP_MAXP44); the
+ * with one sampling frequency (11 bytes for the 14) and the endpoint's wMaxPacketSize UA_EP_MAXP44; the
  * configuration is then 208 bytes (tests/cr_usbrate_test.c compares it with a copy of 0.18's) */
 static void ua_cfg_build(void)
 {
@@ -144,6 +144,7 @@ static void ua_hw_stop(void)
     ua_frame_valid = ua_paused = 0;
     ua_tx_bytes = ua_tx_slot = 0;
     sie_wr(S_INDEX, 2);
+    if (usb.timeouts) return;                  /* Host switching must stop at the first dead SIE wait. */
     sie_wr(S_TXCSR1, 0x48);
 }
 
@@ -151,12 +152,25 @@ static void ua_hw_stop(void)
  * while DMA owns the current one, keeping PCM packing out of the critical
  * path between noticing completion and arming the next IN transfer.
  * An empty IN response loses a millisecond of the host's audio clock. */
+static int ua_sie_ok(void)
+{
+    if (usb.timeouts || !usb.up) {
+        /* Leave the high-priority service on the first failed transaction.
+         * Main's existing usb_retry will reset/re-attach the controller. */
+        usb.up = 0;
+        return 0;
+    }
+    return 1;
+}
+
 static void ua_tx_fill(void)
 {
     if (ua.cap_alt) {
         uint32_t csr;
         sie_wr(S_INDEX, 2);
+        if (!ua_sie_ok()) return;
         csr = sie_rd(S_TXCSR1);
+        if (!ua_sie_ok()) return;                /* an unread CSR does not prove DMA released its buffer */
         ua_dbg.csr_or |= csr;
         ua_dbg.csr_last = csr;
         if (csr & 1u) {
@@ -165,6 +179,8 @@ static void ua_tx_fill(void)
             if (ua_armed && !ua.cap_hold && ua_dbg.arm_last && UA_DBG_NOW() - ua_dbg.arm_last > 20000u * UA_DBG_US) {
                 ua.cap_hold = 1;
                 ua_cap_reset();
+                ua.rs_on = 0;
+                ua_tx_bytes = 0;                /* discard only the prepared slot; DMA still owns the other */
                 ua_dbg.holds++;
             }
         }
@@ -176,6 +192,8 @@ static void ua_tx_fill(void)
                 if (ua.cap_hold) {              /* its first (or first again): the ring is fed from now, primes, */
                     ua.cap_hold = 0;            /* then plays: no overrun while the host has not started */
                     ua_cap_reset();
+                    ua.rs_on = 0;
+                    ua_tx_bytes = 0;
                     if (since > ua_dbg.first_take_max)
                         ua_dbg.first_take_max = since;
                     ua_dbg.first_take_ms = since;
@@ -189,6 +207,10 @@ static void ua_tx_fill(void)
             {
                 uint32_t now = UA_DBG_NOW(), g = now - ua_dbg.arm_last;
                 if (ua_dbg.arm_last) {
+                    if (g > 1200u * UA_DBG_US) {
+                        CFD_EVENT(CFD_USB, CFD_USB_ARM_GAP, csr, g, ua.tx_packets);
+                        CFD_FLASH_CONTEXT(CFD_USB);
+                    }
                     if (g > ua_dbg.arm_gap_max)
                         ua_dbg.arm_gap_max = g;
                     ua_dbg.arm_gap[g < 1200u * UA_DBG_US ? 0 : g < 2500u * UA_DBG_US ? 1 : 2]++;
@@ -197,15 +219,15 @@ static void ua_tx_fill(void)
             }
             if (!ua_tx_bytes)                   /* first packet after a stream reset */
                 ua_tx_bytes = ua_transmit(ua_tx[ua_tx_slot]);
-            if (ua_tx_bytes == 528u)
+            if (!ua.r48 && ua_tx_bytes == 44u * UA_CAP_CHANNELS * 2u)
                 ua_dbg.pk528++;
-            else if (ua_tx_bytes == 540u)
+            else if (!ua.r48 && ua_tx_bytes == 45u * UA_CAP_CHANNELS * 2u)
                 ua_dbg.pk540++;
-            else if (ua.r48 && ua_tx_bytes == 576u)
+            else if (ua.r48 && ua_tx_bytes == 48u * UA_CAP_CHANNELS * 2u)
                 ua_dbg.pk576++;                 /* 48 kHz: 48 frames; 47 or 49 on a nudge */
-            else if (ua.r48 && ua_tx_bytes == 564u)
+            else if (ua.r48 && ua_tx_bytes == 47u * UA_CAP_CHANNELS * 2u)
                 ua_dbg.pk564++;
-            else if (ua.r48 && ua_tx_bytes == 588u)
+            else if (ua.r48 && ua_tx_bytes == 49u * UA_CAP_CHANNELS * 2u)
                 ua_dbg.pk588++;
             else {
                 ua_dbg.pk_other++;
@@ -214,6 +236,10 @@ static void ua_tx_fill(void)
             ua_dbg.frames_open += ua_tx_bytes / (2u * UA_CAP_CHANNELS);
             fm1_usb_ep_send(2, ua_tx[ua_tx_slot], ua_tx_bytes);
             sie_wr(S_TXCSR1, 1);
+            if (!ua_sie_ok()) return;            /* this slot may belong to DMA; do not prepare into it */
+#if CF_EVENT_DIAG && UA_CAP_CHANNELS == 2u
+            cf_diag_pcm(ua_tx[ua_tx_slot], ua_tx_bytes, ua_dbg.frames_open - ua_tx_bytes / 4u);
+#endif
             ua.tx_packets++;
             ua_tx_slot ^= 1u;
             ua_tx_bytes = 0;
@@ -234,8 +260,8 @@ static int ua_set_interface(uint16_t interface, uint16_t alt)
     if (UAC_BLOCKED())
         alt = 0;                                /* (SAFE MODE presents no audio function: belt and braces) */
     ua_cap_reset();
+    ua.rs_on = 0;                               /* every SET_INTERFACE initializes a new stream, even alt1 again */
     if (alt && !ua.cap_alt) {
-        ua.rs_on = 0;                           /* (48 kHz: the resampler's history is the last stream's) */
         ua_dbg.open_at = fm1_ms;
         ua_dbg.opens++;
         ua_dbg.arm_last = 0;
@@ -247,6 +273,7 @@ static int ua_set_interface(uint16_t interface, uint16_t alt)
         ua_dbg.open_close_ms = fm1_ms - ua_dbg.open_at;
     }
     ua.cap_alt = (uint8_t)alt;
+    CFD_EVENT(CFD_USB, CFD_USB_STREAM, alt, ua.r48 ? UA_RATE48 : UA_RATE, ua_dbg.opens);
     ua.cap_hold = (uint8_t)alt;                 /* fed once the host takes its first packet (ua_tx_fill) */
     ua_armed = 0;
     if (alt)
@@ -359,14 +386,40 @@ static __attribute__((noinline)) uint32_t ua_block48(const int16_t *stage, uint3
     return k;
 }
 
+/* A timed-out SIE read returns zero, not a valid frame byte. Successful reads
+ * reset usb.timeouts, so checking it only after the complete snapshot can
+ * turn alternating success/failure into an endless high-byte retry in TIMER5.
+ * One rollover retry is enough for a normal snapshot; otherwise let main's
+ * existing controller recovery run instead of holding the audio/input IRQs. */
+static int ua_frame_read(uint32_t *frame)
+{
+    for (uint32_t attempt = 0; attempt < 2u; attempt++) {
+        uint32_t hi = sie_rd(S_FRAME2) & 7u;
+        if (!ua_sie_ok()) return 0;
+        uint32_t lo = sie_rd(S_FRAME1);
+        if (!ua_sie_ok()) return 0;
+        uint32_t again = sie_rd(S_FRAME2) & 7u;
+        if (!ua_sie_ok()) return 0;
+        if (hi == again) {
+            *frame = lo | hi << 8;
+            return 1;
+        }
+    }
+    usb.up = 0;
+    return 0;
+}
+
 static void ua_hw_poll(void)
 {
-    uint32_t n, f;
+    uint32_t f;
     if (!usb.config)
         return;
     if (usb.suspended) {
         if (!ua_paused) {
             ua_cap_reset();
+            ua.rs_on = 0;
+            ua.cap_hold = ua.cap_alt;
+            ua_armed = 0;
             if (ua.cap_alt)
                 ua_cap_config();
             ua_paused = 1;
@@ -384,12 +437,8 @@ static void ua_hw_poll(void)
         return;
     }
     ua_tx_fill();
-    /* FRAME1 may roll over between reads: retry with a stable high byte. */
-    do {
-        n = sie_rd(S_FRAME2) & 7u;
-        f = sie_rd(S_FRAME1);
-    } while (n != (sie_rd(S_FRAME2) & 7u) && usb.up);
-    f |= n << 8;
+    if (!usb.up || !ua_frame_read(&f))
+        return;
     if (!ua_frame_valid || f != ua_frame) {
         if (ua_frame_valid) {
             uint32_t gap = (f - ua_frame) & 2047u;
@@ -402,6 +451,8 @@ static void ua_hw_poll(void)
         ua_dbg.frame_last = f;
         ua_sof();
     }
+    /* A host IN can release EP2 during the frame read, even on the same SOF. */
     ua_tx_fill();
-    ua_tx_prepare();
+    if (usb.up)
+        ua_tx_prepare();
 }

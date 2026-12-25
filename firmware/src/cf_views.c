@@ -31,7 +31,20 @@ static const cf_icon_t CF_ICON[SCR_N] = {
     [SCR_ARP] = {8, 7, {".......#", ".......#", ".....###", ".....#..", "...###..", "...#....", "####...."}},
     [SCR_SEQ] = {7, 7, {"...#...", "...#.#.", "..#.#..", "..##...", ".#...#.", ".#...#.", "#######"}},
     [SCR_SAVE] = {7, 7, {"######.", "#.##.##", "#.##..#", "#.....#", "#.###.#", "#.###.#", "#######"}},
+    /* (0.6-rc6, the designer's pair 1, the owner's pick: the SEQUENCER two beamed notes, the rhythm machine the snare
+     * with crossed sticks the owner chose for the plaque in rc4; one drawing at 2x in a head, at 1x on the plaque) */
+    [SCR_SQ] = {7, 7, {"..#####", "..#...#", "..#...#", "..#...#", "###.###", "###.###", "......."}},
+    [SCR_DRUM] = {7, 7, {"#.....#", ".#...#.", "..#.#..", "#######", "#.#.#.#", "#.#.#.#", "#######"}},
 };
+static void draw_icon1(int x, int y, uint32_t scr, uint8_t c)    /* .. at 1x, from its top left (the plaque) */
+{
+    const cf_icon_t *ic = &CF_ICON[scr % SCR_N];
+    int i, j;
+    for (j = 0; j < ic->h; j++)
+        for (i = 0; i < ic->w; i++)
+            if (ic->row[j][i] == '#')
+                fb_rect(x + i, y + j, 1, 1, c);
+}
 static void draw_icon(int xr, int ymid, uint32_t scr, uint8_t c)   /* xr: its right edge */
 {
     const cf_icon_t *ic = &CF_ICON[scr % SCR_N];
@@ -77,13 +90,13 @@ static void draw_chevron(int x, int y, int right, uint8_t c)   /* 5 x 7, its str
         fb_rect(x + (right ? 3 - d : d), y + r, 2, 1, c);
     }
 }
-/* the pager on the line under the title; name: the page's name after it (0: the title is the page). wrap: SELECT goes
- * round (else the arrow at an end is dark) */
-static void draw_pager(int cur, int n, int wrap, const char *name)
+/* SELECT page marks, shared by section heads and the centred guide.
+ * Independent ends: turning right on the last guide page finishes it. */
+static int draw_page_marks(int x, int y, int cur, int n, int back, int next)
 {
-    int i, x = 8, y = HEAD_LINE + 3, lit = cu.now - cv_turn_ms < 220u && cv_turn_ms;
-    uint8_t cl = !wrap && cur == 0 ? FL_BG3 : lit && cv_turn_dir < 0 ? C_ACC(0) : FL_INK2;
-    uint8_t cr = !wrap && cur == n - 1 ? FL_BG3 : lit && cv_turn_dir > 0 ? C_ACC(0) : FL_INK2;
+    int i, lit = cu.now - cv_turn_ms < 220u && cv_turn_ms;
+    uint8_t cl = !back ? FL_BG3 : lit && cv_turn_dir < 0 ? C_ACC(0) : FL_INK2;
+    uint8_t cr = !next ? FL_BG3 : lit && cv_turn_dir > 0 ? C_ACC(0) : FL_INK2;
     draw_chevron(x, y - 1, 0, cl);
     x += 8;
     for (i = 0; i < n; i++) {
@@ -92,7 +105,12 @@ static void draw_pager(int cur, int n, int wrap, const char *name)
         x += w + 3;
     }
     draw_chevron(x + 2, y - 1, 1, cr);
-    x += 12;
+    return x + 12;
+}
+/* The pager on the line under the title, optionally followed by a page name. */
+static void draw_pager(int cur, int n, int wrap, const char *name)
+{
+    int x = draw_page_marks(8, HEAD_LINE + 3, cur, n, wrap || cur > 0, wrap || cur < n - 1);
     if (name && name[0]) {
         char b[24];
         fb_signs(name, b, sizeof b);
@@ -222,6 +240,215 @@ static void view_display(int x0)
     }
 }
 
+/* ------------------------------------------------- GLOBAL > OTG / Bluetooth --- */
+static uint32_t cv_link_seen[3], cv_link_ms[3];
+/* Compact instruments with the same pixel primitives as the other GLO pages.
+ * Packet motion is driven by actual transport counters; scanning waves only
+ * mean discovery. No fake notes, no additional canvas or audio work. */
+static void cv_link_peer(int x, int y, int keyboard, uint8_t ink, int lit)
+{
+    int i;
+    if (keyboard) {
+        fb_rbox(x, y + 2, 49, 25, 3, cf_panel(2));
+        fb_rframe(x, y + 2, 49, 25, ink);
+        fb_rect(x + 4, y + 6, 12, 3, C_ACC(2));
+        for (i = 0; i < 7; i++) fb_rect(x + 4 + i * 6, y + 13, 5, 10,
+                lit && i == (int)(cv_link_seen[0] % 7u) ? C_ACC(0) : FL_INK2);
+        for (i = 0; i < 6; i++)
+            if (i != 2) fb_rect(x + 8 + i * 6, y + 13, 3, 5, FL_BG);
+    } else {
+        fb_rbox(x + 4, y, 41, 26, 3, cf_panel(2));
+        fb_rframe(x + 4, y, 41, 26, ink);
+        fb_rect(x + 8, y + 4, 33, 16, FL_BG);
+        for (i = 0; i < 4; i++) {
+            int h = lit ? 3 + (int)((cu.now / 100u + (uint32_t)i * 3u) % 10u) : 4;
+            fb_rect(x + 12 + i * 7, y + 17 - h, 3, h, lit ? C_ACC(1) : FL_INK3);
+        }
+        fb_rect(x, y + 28, 49, 2, FL_INK3);
+    }
+}
+
+/* Searching: an empty dashed slot as tall as the BLE laptop opposite, and a
+ * thick-rimmed magnifier sweeping slowly left and right across it, centred under the label. */
+static void cv_link_search(int x, int y)
+{
+    static const int8_t sweep[16] = {0, 3, 5, 6, 7, 6, 5, 3, 0, -3, -5, -6, -7, -6, -5, -3};
+    static const uint8_t ro[9] = {8, 8, 8, 7, 7, 6, 5, 4, 2}, ri[6] = {5, 5, 4, 4, 3, 1};
+    int dx = sweep[cu.now / 125u % 16u];
+    int cx = x + 22 + dx, cy = y + 12 - (dx > 5 || dx < -5), i;
+
+    for (i = 3; i < 46; i += 5) {
+        fb_hline(x + i, y, 3, FL_INK3);
+        fb_hline(x + i, y + 28, 3, FL_INK3);
+    }
+    for (i = 3; i < 24; i += 5) {
+        fb_vline(x, y + i, 3, FL_INK3);
+        fb_vline(x + 48, y + i, 3, FL_INK3);
+    }
+    for (i = 0; i < 9; i++) {
+        fb_hline(cx - ro[i], cy - i, 2 * ro[i] + 1, FL_INK2);
+        fb_hline(cx - ro[i], cy + i, 2 * ro[i] + 1, FL_INK2);
+    }
+    for (i = 0; i < 6; i++) {
+        fb_hline(cx - ri[i], cy - i, 2 * ri[i] + 1, cf_panel(2));
+        fb_hline(cx - ri[i], cy + i, 2 * ri[i] + 1, cf_panel(2));
+    }
+    fb_line(cx - 3, cy - 1, cx - 1, cy - 3, C_ACC(0));
+    for (i = 0; i < 3; i++) fb_line(cx + 6 + (i == 1), cy + 6 + (i == 2), cx + 11 + (i == 1), cy + 11 + (i == 2), C_ACC(1));
+}
+
+/* Phone/PC takes precedence over ACTION: SAVE always frees this connection. */
+static int cv_bt_peer_lines(char line[40], const char **hint)
+{
+    uint32_t seconds = cf_ble_free_seconds();
+    if (seconds) {
+        kfmt(line, 40, "free for ");
+        kint(line + str_len(line), (int)seconds, " s");
+        *hint = "connect your other device now";
+        return 1;
+    }
+    if (!cf_ble_peer_connected()) return 0;
+    kfmt(line, 40, "connected: ");
+    if (!cf_ble_peer_name(line + 11, 21)) {
+        kfmt(line, 40, "connected: phone or computer");
+    } else if (fb_text_w(&CF_FONT_UI, line, 1) > 200) {
+        uint32_t n = str_len(line);
+        do {
+            n--;
+            kfmt(line + n, 40 - n, "...");
+        } while (n > 11u && fb_text_w(&CF_FONT_UI, line, 1) > 200);
+    }
+    *hint = "hold [SAVE] to disconnect";
+    return 1;
+}
+
+static void view_usb(int x0)
+{
+    int y = VIEW_Y, host = cf_usb_host_wanted() != 0u, usb = cf_usb_host_connected() != 0u;
+    uint32_t usb_mode = cf_usb_host_mode();
+    int searching = usb_mode != CF_USB_COMPUTER && !usb;
+    int usb_in = host && (usb_mode != CF_USB_AUTO || usb);
+    uint32_t mode = cf_ble_mode(), events[3] = {cf_usb_host_events(), cf_ble_events_in(), cf_ble_events_out()};
+    int bt = cf_ble_ready() || cf_ble_peer_connected(), age[3], i;
+    char line[40], status[40];
+    const char *hint = 0, *accent_hint = 0, *chip_line = 0;
+    uint8_t text_ink = FL_INK2;
+    for (i = 0; i < 3; i++) {
+        if (events[i] != cv_link_seen[i]) { cv_link_seen[i] = events[i]; cv_link_ms[i] = cu.now; }
+        age[i] = cv_link_ms[i] ? (int)(cu.now - cv_link_ms[i]) : 600;
+    }
+    fb_text_c(&CF_FONT_MICRO, x0 + 26, y, usb_in ? "USB IN" : "USB", FL_INK2, 1);
+    fb_text_c(&CF_FONT_MICRO, x0 + 191, y, "BLE MIDI", mode ? C_SEC(1) : FL_INK3, 1);
+    if (searching)
+        cv_link_search(x0 + 2, y + 17);
+    else
+        cv_link_peer(x0 + 2, y + 17, host, usb ? C_ACC(1) : FL_INK3, usb && age[0] < 400);
+    cv_link_peer(x0 + 166, y + 17, mode == 2u, bt ? C_SEC(1) : FL_INK3,
+                 bt && (age[1] < 400 || age[2] < 400));
+    /* USB cable: a visible gap until attached; arrow into FM-1 in OTG mode. */
+    fb_hline(x0 + 51, y + 31, 15, FL_INK3);
+    fb_hline(x0 + 73, y + 31, 16, FL_INK3);
+    if (usb) {
+        fb_hline(x0 + 66, y + 31, 7, C_ACC(2));
+        fb_line(x0 + 80, y + 28, x0 + 84, y + 31, C_ACC(1));
+        fb_line(x0 + 80, y + 34, x0 + 84, y + 31, C_ACC(1));
+        if (age[0] < 400) fb_rect(x0 + 52 + age[0] * 31 / 400, y + 29, 4, 4, C_ACC(0));
+    } else {
+        int b = (int)((cu.now / 450u) & 1u);
+        fb_rframe(x0 + 61 + b, y + 28, 6, 7, FL_INK2);
+        fb_rframe(x0 + 72 - b, y + 28, 6, 7, FL_INK2);
+    }
+
+    /* FM-1 in the centre, including its little plant. */
+    fb_rbox(x0 + 90, y + 10, 37, 39, 4, cf_panel(2));
+    fb_rframe(x0 + 90, y + 10, 37, 39, FL_INK2);
+    for (i = 0; i < 3; i++) fb_rbox(x0 + 94, y + 16 + i * 9, 3, 3, 1, FL_INK3);
+    fb_rect(x0 + 101, y + 15, 21, 24, FL_BG);
+    fb_vline(x0 + 112, y + 23, 11, C_ACC(1));
+    fb_line(x0 + 112, y + 27, x0 + 108, y + 23, C_ACC(2));
+    fb_line(x0 + 112, y + 25, x0 + 116, y + 21, C_ACC(1));
+    fb_rect(x0 + 110, y + 19, 5, 3, C_ACC(0));
+    for (i = 0; i < 5; i++) fb_rect(x0 + 94 + i * 6, y + 40, 4, 5, C_ACC(2));
+    fb_text_c(&CF_FONT_MICRO, x0 + 109, y + 1, "FM-1", FL_INK2, 1);
+    /* Radio waves and two separate directions, both carried by one BLE link. */
+    for (i = 0; i < 3; i++) {
+        int x = x0 + 136 + i * 8, h = 3 + i * 3;
+        uint8_t c = bt ? C_SEC(2) : mode && (int)((cu.now / 220u) % 3u) == i ? C_SEC(1) : FL_INK3;
+        fb_line(x, y + 30 - h, x + 3, y + 30, c);
+        fb_line(x + 3, y + 30, x, y + 30 + h, c);
+    }
+    if (bt) {
+        if (age[1] < 400) fb_rect(x0 + 159 - age[1] * 28 / 400, y + 20, 3, 3, C_SEC(0));
+        if (age[2] < 400) fb_rect(x0 + 130 + age[2] * 28 / 400, y + 39, 3, 3, C_SEC(1));
+    }
+    cf_ble_status(status, sizeof status);
+    uint32_t passkey = cf_ble_passkey();
+    int bt_busy = cf_bt_status_is(status, "Connecting") || cf_bt_status_is(status, "Pairing / MIDI setup") ||
+                  cf_bt_status_is(status, "Disconnecting");
+    const char *usb_alert = cf_usb_host_alert();
+    if (cv_bt_peer_lines(line, &hint)) {
+        /* The name/countdown and its SAVE hint override the action chooser. */
+    } else if (cf_bt_action == CFBT_FORGET) {
+        kfmt(line, sizeof line, "clears BLE pairing only");
+        hint = "hold [SAVE] 2 seconds";
+        text_ink = FL_C(FL_R_FIRE, 1);
+    } else if (cf_bt_action == CFBT_UNLINK && cf_bt_can_run()) {
+        kfmt(line, sizeof line, "ends the BLE connection"); hint = "hold [SAVE] to unlink";
+    } else if (passkey != CF_BLE_NO_PASSKEY) {
+        kfmt(line, sizeof line, "PAIR ");
+        for (i = 0; i < 6; i++) { line[10 - i] = (char)('0' + passkey % 10u); passkey /= 10u; }
+        line[11] = 0;
+        hint = "enter code on your device";
+    } else if (usb_alert && (!mode || (mode == CF_BLE_VISIBLE && cf_ble_running() && !bt && !bt_busy))) {
+        kfmt(line, sizeof line, usb_alert);
+        hint = "check power and USB cable";
+    } else if (!mode) {
+        kfmt(line, sizeof line, cf_usb_host_status());
+        hint = searching ? "keyboard needs its own power" : "turn [KNOB2] to choose a mode";
+    } else if (!cf_ble_running()) {
+        if (cf_bt_status_starts(status, "Waiting to save")) {
+            kfmt(line, sizeof line, "stop play and release keys"); hint = "then power FM-1 off and on";
+        } else if (cf_bt_status_starts(status, "Restart")) {
+            kfmt(line, sizeof line, "BLE is saved"); hint = "power FM-1 off and on";
+        } else {
+            kfmt(line, sizeof line, status); hint = "turn [KNOB2] to choose a mode";
+        }
+    } else if (bt_busy) {
+        kfmt(line, sizeof line, status); hint = "please wait";
+    } else if (bt) {
+        kfmt(line, sizeof line, "connected: MIDI in + out"); hint = "turn [KNOB4] to Unlink";
+    } else if (mode == CF_BLE_VISIBLE) {
+        kfmt(line, sizeof line, status); hint = "connect from "; accent_hint = "your MIDI app";
+    } else if (cf_bt_action == CFBT_SCAN) {
+        kfmt(line, sizeof line, "find nearby MIDI keyboards"); hint = "hold [SAVE] to search";
+    } else if (!cf_bt_status_starts(status, "Choose DEVICE") && !cf_bt_status_starts(status, "Scanning")) {
+        kfmt(line, sizeof line, status);
+        hint = cf_bt_can_run() ? "hold [SAVE] to try again" : "turn [KNOB3] to reconnect";
+    } else if (!cf_ble_device_count()) {
+        kfmt(line, sizeof line, "looking for MIDI keyboards"); hint = "put keyboard in pairing mode";
+    } else if (cf_ble_selected() >= cf_ble_device_count()) {
+        chip_line = "turn [KNOB3] to choose"; hint = "then hold [SAVE] to connect";
+    } else {
+        cf_ble_device_name(cf_ble_selected(), line, sizeof line);
+        hint = cf_bt_action == CFBT_CONNECT ? "hold [SAVE] to connect" : "turn [KNOB4] to Connect";
+    }
+    if (chip_line) draw_chip_text_c(y + 50, chip_line, text_ink);
+    else fb_text_halo(&CF_FONT_UI, x0 + 108 - fb_text_w(&CF_FONT_UI, line, 1) / 2,
+                      y + 50, line, text_ink, FL_BG, 1);
+    if (cf_bt_hold) {
+        uint32_t elapsed = cu.now - cf_bt_hold, duration = cf_bt_hold_ms();
+        fb_rect(x0 + 8, y + 68, 200, 6, FL_BG1);
+        fb_rect(x0 + 8, y + 68, (int)(elapsed >= duration ? 200u : elapsed * 200u / duration), 6, text_ink);
+    } else if (accent_hint) {
+        int prefix_w = fb_text_w(&CF_FONT_UI, hint, 1);
+        int accent_w = fb_text_w(&CF_FONT_UI, accent_hint, 1);
+        int x = (FB_W - prefix_w - accent_w - fb_text_w(&CF_FONT_UI, "!", 1)) / 2;
+        fb_text_halo(&CF_FONT_UI, x, y + 65, hint, FL_INK, FL_BG, 1);
+        fb_text_halo(&CF_FONT_UI, x + prefix_w, y + 65, accent_hint, FL_INK, FL_BG, 1);
+        fb_text_halo(&CF_FONT_UI, x + prefix_w + accent_w, y + 65, "!", FL_INK, FL_BG, 1);
+    } else draw_chip_text_c(y + 65, hint, text_ink);
+}
+
 /* ----------------------------------------------------- GLOBAL > MIDI --- */
 /* the unit, its USB cable, two lanes out of it: the chord part on its channel, the bass on its own; a note sent runs
  * along its lane. MIDI OUT Off: the lanes dark, cut */
@@ -234,7 +461,7 @@ static void view_midi(int x0)
 {
     static const char *const NM[4] = {"CHORD", "BASS", "LAYER", "DRUMS"};
     int ym = VIEW_Y + 32, xa = x0 + 54, xb = x0 + 160, p, i;
-    int on = cs.midi_out, chs = cu.page[SCR_GLO] == 2u;
+    int on = cs.midi_out, chs = cu.page[SCR_GLO] == GLO_CHANNELS;
     uint8_t ch[4];
     ch[0] = cs.ch_chord;
     ch[1] = cs.ch_bass;
@@ -380,7 +607,7 @@ static void view_reset(int x0)
         draw_chip_text_c(VIEW_Y + 40, "hold [SAVE] 3 seconds", warn);
         draw_chip_text_c(VIEW_Y + 56, "erases all you made", FL_INK3);
     } else {
-        draw_chip_text_c(VIEW_Y + 40, "turn ACTION to Reset", FL_INK2);
+        draw_chip_text_c(VIEW_Y + 40, "turn [KNOB4] to Reset", FL_INK2);
         draw_chip_text_c(VIEW_Y + 56, "back up first: the site", FL_INK3);
     }
 }
@@ -452,23 +679,33 @@ static uint8_t cv_bass_mark(int n)
 }
 static void view_bass(int x0)
 {
-    int ym = VIEW_Y + 24, w = 192, xa = x0 + 12, amp = 22 * cs.bass_level / 127, live = cf_sn.nb > 0;
+    int ym = VIEW_Y + 24, w = 192, xa = x0 + 12, amp = 22 * cs.bass_level / 127, live = cf_sn.nb > 0, py = VIEW_Y + 50;
     int32_t cyc = 512 << (cs.bass_oct + 2) >> 2;           /* -2: half a cycle .. +2: eight */
     uint32_t ph = live ? cu.now * 2600000u * (uint32_t)(cs.bass_oct + 3) : 0u;
     fb_hline(xa, ym, w, FL_BG3);
     if (!cs.bass_on) {
+        const sq_pat_t *p = &sq_st.pat[cf_sn.sq_pat % SQ_NPAT];
         fb_text_c(&CF_FONT_UI, xa + w / 2, ym - 16, "the bass is off", FL_INK3, 1);
+        if (cf_sn.sq_on && sq_own(p, SQ_BASS) && !((p->mute >> SQ_BASS) & 1u)) {
+            char b[32];                        /* a playing pattern's Bass row plays on under Off (its own MUTE stops
+                                                * it): said here, so Off never seems broken (the owner, 0.6-rc2) */
+            str_cpy(b, "Pattern ? Bass row plays", sizeof b);
+            b[8] = (char)('A' + cf_sn.sq_pat % SQ_NPAT);
+            draw_chip_text_c(ym + 3, b, FL_INK2);
+            draw_chip_text_c(ym + 16, "mute: [SEQ] [SEQ] Bass, [KNOB4]", FL_INK2);
+            py += 7;                           /* (the keys a little lower, under the two lines) */
+        }
     } else {
         if (cs.octaver)
             draw_wave(xa, ym, w, amp / 2 + 1, cyc * 2, ph * 2u, 0, live ? FL_INK2 : FL_INK3, 1);
         draw_wave(xa, ym, w, amp ? amp : 1, cyc, ph, 0, live ? C_ACC(0) : C_ACC(2), 0);
     }
-    draw_piano(x0 + 108 - 35 * 5 / 2, VIEW_Y + 50, 24, 5, 5, 12, cv_bass_mark);
+    draw_piano(x0 + 108 - 35 * 5 / 2, py, 24, 5, 5, 12, cv_bass_mark);
     {                                          /* the octaves under the keys */
         int o;
         for (o = 0; o < 5; o++) {
             char b[3] = {'C', (char)('1' + o), 0};
-            fb_text_c(&CF_FONT_MICRO, piano_cx(x0 + 108 - 35 * 5 / 2, 24, 5, 24 + 12 * o), VIEW_Y + 64, b, FL_INK3, 1);
+            fb_text_c(&CF_FONT_MICRO, piano_cx(x0 + 108 - 35 * 5 / 2, 24, 5, 24 + 12 * o), py + 14, b, FL_INK3, 1);
         }
     }
 }
@@ -765,8 +1002,8 @@ static void view_va_mod(int x0, uint32_t k)
             b[0] = '+', kint(b + 1, (int)amt, 0);
         fb_text_c(&CF_FONT_UI, (xa + xb) / 2, ym - 16, amt ? b : "0", c, 1);
     }
-    fb_text_halo(&CF_FONT_UI, x0 + 6, VIEW_Y + 62, on ? (amt > 0 ? "raises it" : "lowers it") :
-                 !src ? "SRC: pick what moves it" : !dst ? "DST: pick what it moves" : "AMT: how much", FL_INK3, FL_BG, 1);
+    draw_chip_text(x0 + 6, VIEW_Y + 62, on ? (amt > 0 ? "raises it" : "lowers it") :
+                 !src ? "[KNOB1] pick what moves it" : !dst ? "[KNOB2] pick what it moves" : "[KNOB3] set amount", FL_INK3);
 }
 
 /* the VA's page picture, by section */
@@ -1161,7 +1398,7 @@ static uint8_t cv_sel_mark(int n)
 static void view_sel(int x0)
 {
     const cf_form_t *f = sel_form();
-    int off = cf_is_off(&cs.chord, cu.sel_btn), tonic = cs.chord.quantize != CF_Q_OFF ? cs.chord.tonic : 0;
+    int off = cf_is_off(&cs.chord, cu.sel_btn), tonic = ui_quantize() != CF_Q_OFF ? cs.chord.tonic : 0;
     int base = 60 + tonic, lo = 48, wk = 10, xk = x0 + 108 - 21 * wk / 2, i, n, ky = VIEW_Y + 14, bass_pc, stag;
     uint32_t mask = off ? 1u : cf_form_mask(f);
     uint8_t note[12];
@@ -1194,7 +1431,7 @@ static void draw_sel_pointer(void)
 {
     int k, idx, x, y, w, h, bob = (int)((cu.now / 250u) & 1u);
     for (k = 0; k < CF_NKEYS; k++)
-        if (cf_key_role(cs.chord.algo, k, &idx) == CF_ROLE_BUTTON && idx == (int)cu.sel_btn) {
+        if (cf_key_role_cfg(&cs.chord, k, &idx) == CF_ROLE_BUTTON && idx == (int)cu.sel_btn) {
             key_box(k, &x, &y, &w, &h);
             for (idx = 0; idx < 4; idx++)
                 fb_hline(x + w / 2 - 3 + idx, y - 6 + idx + bob, 7 - 2 * idx, C_ACC(0));
@@ -1222,9 +1459,16 @@ static int cv_arp_k(int mode, int len, int i)   /* the arpeggiator's walk (cf_ar
     default: return i % len;
     }
 }
+#include "cf_bio_views.c"
 static void view_arp(int x0)
 {
-    const int mode = cs.arp.mode % CF_ARP_NMODES, run = cf_sn.arp_on && cf_sn.arp_n;
+    if (bio_arp()) {
+        bio_horizon(x0,VIEW_Y);
+        bio_branch(x0,VIEW_Y,ui_arp_style(),cf_sn.arp_on && cf_sn.arp_n);
+        bio_tip(x0,bio.edit ? "press [ARP] to go back" : "press [ARP] for settings");
+        return;
+    }
+    const int mode = ui_arp_mode() % CF_ARP_NMODES, run = cf_sn.arp_on && cf_sn.arp_n;
     int n, i, oc = cs.arp.oct >= 1 && cs.arp.oct <= 4 ? cs.arp.oct : 1, len, lo = 127, hi = 0, sw = 12;
     int xa = x0 + 12, yt = VIEW_Y + 2, h = 40, cur = run ? (int)((cf_sn.arp_idx + 15u) % 16u) : -1;
     uint8_t note[CF_MAX_NOTES], seq[16];
@@ -1237,7 +1481,7 @@ static void view_arp(int x0)
         for (i = 0; i < n; i++)
             note[i] = cf_sn.arp_note_list[i];
     } else {                                     /* (nothing held: the key's triad, to show the pattern) */
-        int t = 60 + (cs.chord.quantize != CF_Q_OFF ? cs.chord.tonic : 0);
+        int t = 60 + (ui_quantize() != CF_Q_OFF ? cs.chord.tonic : 0);
         n = 3;
         note[0] = (uint8_t)t;
         note[1] = (uint8_t)(t + 4);
@@ -1292,9 +1536,10 @@ static void view_arp(int x0)
         fb_rbox(x0 + 164, VIEW_Y + 50, 44, 11, 2, C_ACC(1));
         fb_text_c(&CF_FONT_UI, x0 + 186, VIEW_Y + 49, "LATCH", FL_BG, 1);
     }
-    fb_text_halo(&CF_FONT_UI, x0 + 6, VIEW_Y + 62, !cu.arp_on ? "off: turn ON/OFF to play it" : cu.page[SCR_ARP] ?
+    draw_chip_text(x0 + 6, VIEW_Y + 62, !ui_arp_on() ?
+                 (cu.page[SCR_ARP] ? "off: turn [SELECT] to Pattern" : "off: turn [KNOB1] to play it") : cu.page[SCR_ARP] ?
                  (cs.arp.latch ? "plays on when you let go" : "stops when you let go") : run ? WHAT[mode] :
-                 "hold a chord to play it", FL_INK3, FL_BG, 1);
+                 "hold a chord to play it", FL_INK3);
 }
 
 /* -------------------------------------------------------------- SAVE --- */

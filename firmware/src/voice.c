@@ -17,6 +17,7 @@
 #define TRK_GLIDE(t) ((t)->p[P_GLIDE])               /* a part's portamento (CoralFlower: the LAYER's alone; the chords'
                                                       * glide is its player's, cf_play.c) */
 #endif
+static uint16_t voice_rise;                            /* scoped to new live voices, never the track fader */
 static uint32_t vage;                                   /* voice ages: one clock for every part */
 static int32_t lfo_wave(track_t *t, uint32_t ph)
 {
@@ -82,6 +83,11 @@ static void track_lfo_tick(track_t *t)
 #define VL_TARGET (VL_HALF_US * 82u / 100u)
 #endif
 #define VL_MIN 3u                                       /* (a triad always: the guard sees to the rest) */
+#ifdef CF_PART_POLY
+#define VL_MAXV CF_PART_POLY                            /* (the chords' own: trk_nvoice) */
+#else
+#define VL_MAXV VA_POLY
+#endif
 #define VL_COST_DEF 200u                                /* us a half: a voice of an engine with no estimate */
 static uint32_t vl_ticks[NSND];                         /* this half's render time per part, ticks (fx.c) */
 static uint16_t vl_vblk[NSND];                          /* .. and its voices, summed over the half's blocks */
@@ -92,6 +98,20 @@ static uint16_t vl_all;                                 /* .. and the whole half
 static uint32_t vl_aside_ticks;                         /* this half's time of a sound that gives way by itself
                                                          * (CoralFlower's power-on sound, cf_fx.c cf_boot_yield) */
 static uint16_t vl_aside;                               /* .. the last half's, us: not counted against the parts */
+static uint32_t vl_wait_ticks;                          /* this half's time core 0 waited for core 1 (fx.c) */
+static uint32_t vl_fx_ticks;                            /* this half's effects chain time (cf_fxq.c), core 1's mostly */
+static uint32_t vl_non_ticks[NPART];                    /* this half's note-on time per part (trk_note_on) */
+static uint16_t vl_non_max[NPART];
+enum { VLS_EVQ, VLS_MODE, VLS_MIDI, VLS_SEQ, VLS_PLAY, VLS_OFF, VLS_F0, VLS_F1, VLS_F2, VLS_F3, VLS_RES, VLS_MOUT, VLS_N };   /* the step's burst (cf_out.c cf_audio_block):
+                                                         * UI events, clock mode, MIDI in, the sequencer, the other
+                                                         * players, the note-offs (trk_note_off); each track's
+                                                         * steps (cf_seqp.c sqp_fire, note-ons in), the chords
+                                                         * resolved to the key (sq_resolve), the MIDI out (cfp_midi) */
+static uint32_t vl_seg_ticks[VLS_N];                    /* .. this half's */
+static uint16_t vl_seg_max[VLS_N];                      /* .. the longest half's, us, since the last read */                      /* .. the longest half's, us, since the last read (85 AUDIO
+                                                         * STATS: where a step's burst goes) */
+static uint16_t vl_fx;                                  /* .. the last half's, us */
+static uint16_t vl_wait;                                /* .. the last half's, us: core 0 idle, no part's load */
 
 static uint32_t vl_mark_of(const track_t *t)
 {
@@ -106,24 +126,67 @@ static uint32_t vl_cost_of(const track_t *t)
                                                          * the unit ~1.9x the model: 2902 us x 1.9 / 2000) */
 }
 
-/* a VA part's voices for now: what fits beside the others' last half */
-static uint32_t vl_cap(const track_t *t)
+/* a part's voices for now: what fits beside the others' last half, before any limit */
+static uint32_t vl_room(const track_t *t)
 {
-    uint32_t p = (uint32_t)(t - trk), other, k;
+    uint32_t p = (uint32_t)(t - trk), other, k, q;
+    int32_t o;
     if (p >= NPART)
         return VA_POLY;                                 /* (the tail: what it took along) */
-    other = vl_all - vl_us[p] - vl_aside;
+    o = (int32_t)vl_all - vl_wait - vl_aside;           /* core 0's own time, less what is not counted */
 #if CF_NTAIL
-    other -= vl_us[NTRK];
+    o -= vl_us[NTRK];
 #endif
-    other = other > vl_all ? 0u : other;                /* (wrapped: the parts' sum past the half's) */
+#if CR_CPU1
+    if (cr_dualcore_active() && (CR_C1_PARTS >> p & 1u)) {   /* core 1's part: core 0's work besides its parts (before
+                                                         * and after the job), and core 1's other parts */
+        for (q = 0; q < NPART; q++)
+            o += (CR_C1_PARTS >> q & 1u) ? (q != p ? vl_us[q] : 0) : -(int32_t)vl_us[q];
+#ifdef CF_FX_PIPE
+        o += vl_fx;                                     /* (the effects chain, cf_fxq.c: core 1 runs it first) */
+#endif
+    } else
+#endif
+        o -= vl_us[p];
+    (void)q;
+    other = o > 0 ? (uint32_t)o : 0u;                   /* (below 0: the parts' sum past the half's) */
     k = other < VL_TARGET ? (VL_TARGET - other) / vl_cost_of(t) : 0u;
-    return k < VL_MIN ? VL_MIN : k > VA_POLY ? VA_POLY : k;
+    return k;
+}
+/* a VA part's voices for now */
+static uint32_t vl_cap(const track_t *t)
+{
+    uint32_t p = (uint32_t)(t - trk), k;
+    if (p >= NPART)
+        return VA_POLY;                                 /* (the tail: what it took along) */
+    k = vl_room(t);
+    return k < VL_MIN ? VL_MIN : k > VL_MAXV ? VL_MAXV : k;
 }
 #endif
 
-/* voices the engine may use (POLY and UNISON): its cap, else NPOLY */
+/* voices the engine may use (POLY and UNISON): its cap, else NPOLY. CoralFlower: the chords' fixed CF_CHORD_POLY
+ * while core 1 renders them alone (no other part takes from it, the load does not lower it: the guard is the last
+ * resort), the other parts at most CF_PART_POLY */
+static uint32_t trk_nvoice_part(const track_t *t);
 static uint32_t trk_nvoice(const track_t *t)
+{
+#if defined(CF_CHORD_POLY) && CR_CPU1
+    const engine_t *e = ENGINES[t->engine];
+    if (t == &trk[0] && cr_dualcore_active() && t->engine != ENGI_DRUM) {
+        uint32_t k = CF_CHORD_POLY < e->poly ? CF_CHORD_POLY : e->poly;
+#if CF_VLOAD
+        uint32_t r = vl_room(t);                        /* (core 1's time on the unit, its flash reads and all: as many
+                                                         * as it renders in time, never fewer than the other parts') */
+        r = r < CF_PART_POLY ? CF_PART_POLY : r;
+        k = r < k ? r : k;
+#endif
+        return k;
+    }
+#endif
+    return trk_nvoice_part(t);
+}
+/* .. as any part (UNISON stacks this many on one note: the chords' sound does not thicken with CF_CHORD_POLY) */
+static uint32_t trk_nvoice_part(const track_t *t)
 {
     const engine_t *e = ENGINES[t->engine];
     uint32_t c;
@@ -132,6 +195,9 @@ static uint32_t trk_nvoice(const track_t *t)
         return vl_cap(t);
 #endif
     c = e->cap ? e->cap(t) : e->poly;
+#ifdef CF_PART_POLY
+    c = c > CF_PART_POLY ? CF_PART_POLY : c;
+#endif
     return !c ? NPOLY : c < NVOICE ? c : NVOICE;
 }
 
@@ -148,12 +214,14 @@ static uint32_t voice_units(const track_t *t)
     return e->units ? e->units(t) : trk_nvoice(t) > NPOLY ? 1u : 2u;
 }
 
-/* the budget a part shares: all parts' one (Felucca, one core), or with the second core alive (cr_cpu1.h) part 1's own
- * and part 0's (with parts 2..3, which ChoralRoot leaves silent): each VBUDGET units */
+/* the budget a part shares: all parts' one (Felucca, one core), or with the second core alive (cr_cpu1.h) one per
+ * core, CR_C1_PARTS's and the others': each VBUDGET units */
+#ifndef VB_SAME
 #if CR_CPU1
-#define VB_SAME(a, b) (!cr_dualcore_active() || ((a) == 1u) == ((b) == 1u))
+#define VB_SAME(a, b) (!cr_dualcore_active() || (CR_C1_PARTS >> (a) & 1u) == (CR_C1_PARTS >> (b) & 1u))
 #else
 #define VB_SAME(a, b) 1
+#endif
 #endif
 static uint32_t voices_busy_of(const track_t *self)        /* budget units of the sounding voices (not fading) of the
                                                          * parts that share self's budget */
@@ -247,6 +315,9 @@ static void voice_kill(voice_t *v)                      /* fade out over the nex
     v->gate = 0;
     v->stage = 4;
     voice_kills++;
+    /* Date the operation itself: an end-of-half delta can cross the capture
+     * cutoff (or a one-second summary boundary) and silently omit this kill. */
+    CFD_EVENT(CFD_AUDIO, CFD_VOICES, 0, 1, 0);
 }
 
 /* the budget is full: free room for a voice of part t. 0 = nothing to take (soft) */
@@ -369,6 +440,21 @@ static void vl_half(uint32_t us, uint32_t ticks_per_us)
     vl_all = (uint16_t)(us > 0xFFFFu ? 0xFFFFu : us);
     vl_aside = (uint16_t)(vl_aside_ticks / ticks_per_us > 0xFFFFu ? 0xFFFFu : vl_aside_ticks / ticks_per_us);
     vl_aside_ticks = 0;
+    vl_wait = (uint16_t)(vl_wait_ticks / ticks_per_us > 0xFFFFu ? 0xFFFFu : vl_wait_ticks / ticks_per_us);
+    vl_wait_ticks = 0;
+    vl_fx = (uint16_t)(vl_fx_ticks / ticks_per_us > 0xFFFFu ? 0xFFFFu : vl_fx_ticks / ticks_per_us);
+    vl_fx_ticks = 0;
+    for (p = 0; p < NPART; p++) {
+        uint32_t non = vl_non_ticks[p] / ticks_per_us;
+        if (non > vl_non_max[p])
+            vl_non_max[p] = (uint16_t)(non > 0xFFFFu ? 0xFFFFu : non);
+        vl_non_ticks[p] = 0;
+    }
+#define VL_MAX(m, t) do { uint32_t u_ = (t) / ticks_per_us; if (u_ > (m)) (m) = (uint16_t)(u_ > 0xFFFFu ? 0xFFFFu : u_); \
+                          (t) = 0; } while (0)
+    for (p = 0; p < VLS_N; p++)
+        VL_MAX(vl_seg_max[p], vl_seg_ticks[p]);
+#undef VL_MAX
     for (p = 0; p < NPART; p++) {
         track_t *t = &trk[p];
         voice_t *old = 0;
@@ -404,6 +490,54 @@ static uint32_t vl_fifth(const track_t *t, uint32_t np, uint32_t note)
             return i;
     return NVOICE;
 }
+
+/* Overload follows the shared budget's musical priorities: a release, an
+ * extra unison voice, then a one-shot, before a held melodic pitch. The old
+ * guard tried a chord's fifth before either extra unison or drums. A drum's
+ * logical gate can stay high until its own envelope finishes; it is not a
+ * held key, and its generic ADSR is not a measure of its remaining level. */
+static voice_t *voice_shed_victim(uint32_t *part, uint32_t *slot, uint32_t *reason)
+{
+    voice_t *best = 0;
+    uint32_t best_cat = 5u;
+    int32_t best_level = 0;
+    for (uint32_t p = 0; p < NPART; p++) {
+        track_t *t = &trk[p];
+        const engine_t *e = ENGINES[t->engine];
+        uint32_t mode = trk_vmode(t), low = lowest_held(t);
+#if CR_CPU1
+        if (cr_dualcore_active() && voice_tight != voice_tight_c1 &&
+            !(CR_C1_PARTS >> p & 1u) != !voice_tight_c1)   /* (with the second core: the voices of the core that is
+                                                         * short of time, not the other's) */
+            continue;
+#endif
+        uint32_t fifth = mode == V_POLY && !e->oneshot ? vl_fifth(t, NVOICE, 128u) : NVOICE;
+        for (uint32_t i = 0; i < NVOICE; i++) {
+            voice_t *v = &t->v[i];
+            uint32_t cat, why;
+            int32_t level = 0;
+            if (!v->active || v->stage == 4u) continue;
+            if (!v->gate && !e->oneshot) {
+                cat = 0; why = 1;
+                level = e->level ? e->level(t, v) : v->env;
+            } else if (!e->oneshot && mode != V_POLY && i > 0u) {
+                cat = 1; why = 4;
+            } else if (e->oneshot) {
+                cat = 2; why = 5;
+                level = e->level ? e->level(t, v) : 0;
+            } else if (mode == V_POLY && i != low) {
+                cat = i == fifth ? 3u : 4u;
+                why = i == fifth ? 2u : 3u;
+            } else continue;
+            if (!best || cat < best_cat || (cat == best_cat &&
+                (level < best_level || (level == best_level && v->age < best->age)))) {
+                best = v; best_cat = cat; best_level = level;
+                *part = p; *slot = i; *reason = why;
+            }
+        }
+    }
+    return best;
+}
 #endif
 
 static voice_t *voice_alloc(track_t *t, uint32_t note, uint32_t vel)
@@ -411,7 +545,7 @@ static voice_t *voice_alloc(track_t *t, uint32_t note, uint32_t vel)
     const engine_t *e = ENGINES[t->engine];
     uint32_t i, np = trk_nvoice(t), best = np, low = np, nfree = 0;
     int32_t bd = 0x7FFFFFFF;
-    if (voice_tight)
+    if (VOICE_TIGHT(t))
         voice_tail_yield();                             /* (a new note on a tight core: the tail's oldest goes) */
 #ifdef VOICE_NEW_NOTE
     VOICE_NEW_NOTE();                                   /* (CoralFlower: the power-on sound gives way, cf_fx.c) */
@@ -456,13 +590,14 @@ static voice_t *voice_alloc(track_t *t, uint32_t note, uint32_t vel)
         uint32_t k = voice_victim(t, 0, &vp);
         if (k < np && vp == t && (!voice_fade_steal || !t->v[k].env_out)) {
             voice_steals++;
+            CFD_EVENT(CFD_AUDIO, CFD_VOICES, 0, 0, 1);
             return &t->v[k];                            /* our own: restart it in place (no click) */
         }
         if (k >= NVOICE)
             break;
         voice_kill(&vp->v[k]);
     }
-    if (voice_tight)                                     /* (tight: a released voice first, the steal below) */
+    if (VOICE_TIGHT(t))                                     /* (tight: a released voice first, the steal below) */
         for (i = 0; i < np && best == np; i++)
             if (t->v[i].active && !t->v[i].gate && t->v[i].stage != 4u)
                 goto steal;
@@ -505,6 +640,7 @@ steal:
             if (i != low && (!voice_fade_steal || t->v[i].stage != 4u) && (best == np || t->v[i].age < t->v[best].age))
                 best = i;
     voice_steals++;
+    CFD_EVENT(CFD_AUDIO, CFD_VOICES, 0, 0, 1);
     if (voice_fade_steal && !(best < np && !t->v[best].env_out) && vsq_push(t, note, vel)) {   /* fade it, the note
                                                          * next block (vsq); one not rendered yet (silent): in place */
         if (best < np)
@@ -546,6 +682,7 @@ static void voice_start(track_t *t, voice_t *v, uint32_t note, uint32_t vel, int
     v->active = 1;
     v->stage = 1;
     v->age = ++vage;
+    v->rise = voice_rise;
     v->pitch16 = (int32_t)note * 16;
     v->mvel = t->m_vel;                                 /* mod.c: the note's VEL and RAND */
     v->mrnd = t->m_rnd;
@@ -579,7 +716,7 @@ static void voice_start(track_t *t, voice_t *v, uint32_t note, uint32_t vel, int
  * engine's voice cap, spread by DETUNE over the same width) */
 static void mono_play(track_t *t, uint32_t note, uint32_t vel, int retrig, int glide)
 {
-    uint32_t mode = (uint32_t)t->p[P_VOICE], nv = mode == V_UNISON ? trk_nvoice(t) : 1u, i;
+    uint32_t mode = (uint32_t)t->p[P_VOICE], nv = mode == V_UNISON ? trk_nvoice_part(t) : 1u, i;
     for (i = 0; i < nv; i++) {
         voice_t *v = &t->v[i];
         int32_t k = 2 * (int32_t)i - (int32_t)(nv - 1u);   /* -7 .. 7 */
@@ -636,7 +773,7 @@ static void mono_remove(track_t *t, uint32_t note)
     t->nmono = (uint8_t)k;
 }
 
-static void trk_note_on(track_t *t, uint32_t note, uint32_t vel)
+static void trk_note_on_now(track_t *t, uint32_t note, uint32_t vel)
 {
     uint32_t any = 0, i, mode = trk_vmode(t);
     if (t->p[P_MUTE])
@@ -685,8 +822,19 @@ static void trk_note_on(track_t *t, uint32_t note, uint32_t vel)
             mono_play(t, want, vel, !sounding, sounding && (TRK_GLIDE(t) != 0 || t->slide_glide));
     }
 }
+static void trk_note_on(track_t *t, uint32_t note, uint32_t vel)   /* (timed per part: vl_non_ticks) */
+{
+#if CF_VLOAD
+    uint32_t t0 = VL_NOW(), p = (uint32_t)(t - trk);
+    trk_note_on_now(t, note, vel);
+    if (p < NPART)
+        vl_non_ticks[p] += VL_NOW() - t0;
+#else
+    trk_note_on_now(t, note, vel);
+#endif
+}
 
-static void trk_note_off(track_t *t, uint32_t note)
+static void trk_note_off_now(track_t *t, uint32_t note)
 {
     uint32_t i, k = 0, mode = trk_vmode(t);
     for (i = 0; i < t->xp_n; i++)                       /* not sounding yet (engine switch): forget it */
@@ -698,7 +846,7 @@ static void trk_note_off(track_t *t, uint32_t note)
     vsq_drop(t, note);                                 /* waiting for a stolen voice's fade: forget it */
     mono_remove(t, note);                              /* a mode change must not retain a released key */
     if (mode != V_POLY) {
-        uint32_t nv = mode == V_UNISON ? trk_nvoice(t) : 1u;
+        uint32_t nv = mode == V_UNISON ? trk_nvoice_part(t) : 1u;
         if (t->mono_note == note) {
             uint32_t next = mono_pick(t);
             if (next) {                                 /* fall back to a held note, legato */
@@ -718,6 +866,16 @@ static void trk_note_off(track_t *t, uint32_t note)
             t->v[i].gate = 0;
             t->v[i].stage = 3;
         }
+}
+static void trk_note_off(track_t *t, uint32_t note)  /* (timed: vl_off_ticks) */
+{
+#if CF_VLOAD
+    uint32_t t0 = VL_NOW();
+    trk_note_off_now(t, note);
+    vl_seg_ticks[VLS_OFF] += VL_NOW() - t0;
+#else
+    trk_note_off_now(t, note);
+#endif
 }
 
 /* CoralFlower's chord glide (cf_play.c): voices move between the notes of two chords instead of restarting.
@@ -985,6 +1143,12 @@ static uint32_t track_render_x(track_t *t, int32_t *out, int32_t *side, uint8_t 
                 m.amp1 = mulq15(m.amp1, 32767 - mulq15((lfo + 32768) >> 1, p[P_LD_AMP] * 258));
             if (fade)                                   /* linear to 0 over the fade */
                 m.amp1 = m.amp1 * (int32_t)(t->xf - 1u) / (int32_t)XF_BLOCKS;
+            /* Use the ordinary amplitude interpolation (also FM6 and VA).
+             * Velocity, envelopes, filters and the other parts stay intact. */
+            if (v->rise) {
+                v->rise = v->rise > n ? v->rise - n : 0;
+                if (v->rise) m.amp1 = mulq15(m.amp1, 32768 - v->rise);
+            }
             m.amp0 = v->env_out;
             v->env_out = m.amp1;
         }

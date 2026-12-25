@@ -3,13 +3,19 @@
  *
  * One record keeps what the screens and GLO set (cf_set_t cs, the parts' sounds as places in the sound row with it).
  * It is read at power-on, before the first picture (cf_splash), and written half a second after the last change, even
- * while the unit sounds and never stops: the object keeps a log (storage.c ST_LOG_OBJ), so a change is two page
- * programs of about 1 ms each, made when the audio has room, and no erase (a flash erase stops the audio for about
- * 45 ms). A change switched off a second later is kept (the owner, 2026-10-21: "Бас почему-то выбранный не
+ * while the unit sounds: the object keeps a log (storage.c ST_LOG_OBJ), so small changes need only short writes.
+ * CoralFlower's driver slices program/erase operations with suspend/resume, keeping interrupts and live input
+ * serviced between slices. Autosaves hold an immutable record and return to
+ * the main loop after bounded work. Drawing also advances the job between tile
+ * rows; full controls run between frames and in the idle loop.
+ * Explicit SAVE/backup still finish their transactions synchronously. A change switched off a second later is kept (the owner, 2026-10-21: "Бас почему-то выбранный не
  * сохраняется"; BOOT SND set On, HOME, off: gone, its 5 s preview held the old save back; "Сохранять всё сразу").
- * About 29 changes fit without a pause; a quiet moment (nothing sounding for a second, no change for 1.5 s) tidies the
- * flash: the newest record where 0.4.1 and older read it, the other copy erased for the next ones (storage.c
- * st_tidy). Only when the log is full does a change wait for that quiet moment. SAFE MODE neither reads nor writes it.
+ * Each change goes as what changed (0.6, storage.c st_dput): about 200 fit without a pause (29 before). A quiet moment
+ * (nothing sounding for a second, no change for 1.5 s) tidies the flash: the newest record whole where 0.4.1 and older
+ * read it, the other copy erased for the next ones (storage.c st_tidy). A full log can now roll over while playing;
+ * normal autosave does not wait indefinitely for silence in a DAW session. The sounds' edits and the patterns'
+ * own sounds are kept the same way. SAFE MODE neither
+ * reads nor writes it.
  *
  * Where: OBJ_PROJECT0 + 3 (0x9D000 / 0x9E000, storage.c's A/B pair), ChoralRoot's CZ-1 tone store, which CoralFlower
  * (no CZ engine) does not use. Anything there that is not our record (another magic, version or size, a bad check)
@@ -33,8 +39,8 @@ _Static_assert(sizeof(cf_rec_t) <= ST_LOG_MAX, "settings: a record fits one log 
 _Static_assert(sizeof(cf_set_t) == 188u, "settings: 0.4.1 takes a record of this size (a new field fits the padding, "
                "or a downgrade loses the settings)");
 _Static_assert(__builtin_offsetof(cf_set_t, notes_in) == 172u && __builtin_offsetof(cf_set_t, mark) == 174u &&
-               __builtin_offsetof(cf_set_t, rsv_ci) == 175u,
-               "settings: NOTES IN, the ARP's byte and 0.5's mark sit where 0.4.x keeps the looper's four");
+               __builtin_offsetof(cf_set_t, in_ch) == 175u,
+               "settings: NOTES IN, the ARP's byte, 0.5's mark and IN CH sit where 0.4.x keeps the looper's four");
 _Static_assert(OBJ_PROJECT0 + 3u == ST_LOG_OBJ, "settings: the object that keeps the log");
 
 static cf_rec_t cf_rec;
@@ -43,6 +49,33 @@ static uint32_t cfs_changed_ms, cfs_sound_ms, cfs_retry_ms;
 static uint8_t cfs_loaded;                /* cs came from flash at power-on */
 static uint8_t cfs_restore_lock;          /* a backup restored the record (cf_backup.c): no save until the restart */
 static uint8_t cfs_tidy;                  /* the flash is tidy (storage.c st_tidy): nothing to do in a quiet moment */
+
+static uint8_t cfs_background_tidy;
+static void cfs_background_done(int rc);
+/* Re-evaluate on every submission: UCUN may have switched to the blocking
+ * writer since the previous save. A queued erase is gated by the driver too. */
+#ifdef CF_FLASH_COOP
+static uint8_t st_coop_allowed;            /* driver state; also declared before it in host fixtures */
+#define CFS_PLAY_HOW (st_coop_allowed ? 0u : ST_NOERASE)
+#else
+#define CFS_PLAY_HOW ST_NOERASE
+#endif
+static int cfs_background_put(uint32_t obj, const void *src, uint32_t len, uint32_t how)
+{
+    int rc = st_async_put(obj, src, len, how, cfs_background_done);
+    if (!rc) {
+        cfs_background_tidy = 0;
+        if (obj == CF_SET_OBJ)
+            CFD_EVENT(CFD_MAIN, CFD_SAVE_BEGIN, 0u, ((const cf_rec_t *)st_async.data)->check, len);
+    }
+    return rc;
+}
+static int cfs_background_clean(uint32_t obj)
+{
+    int rc = st_async_tidy(obj, cfs_background_done);
+    if (!rc) cfs_background_tidy = 1;
+    return rc;
+}
 
 static uint32_t cfs_fnv(const void *p, uint32_t n)
 {
@@ -126,7 +159,8 @@ static void cfs_sanitize(cf_set_t *s)
         s->notes_in = d.notes_in;
     s->arp_keep = s->arp_keep != 0;
     s->mark = CF_SET_MARK05;
-    s->rsv_ci = 1;                                /* (0.4.x reads it as the looper's COUNT-IN) */
+    if (s->in_ch < CF_INCH_ALL || s->in_ch > CF_INCH_ALL + 16u)
+        s->in_ch = CF_INCH_ALL;                   /* (0.4.x reads it as the looper's COUNT-IN, 0.5 as a 1 to keep) */
     {                                     /* the chain: each effect once, in some order; the values in range */
         uint32_t seen = 0, e;
         for (i = 0; i < CFX_N; i++)
@@ -142,11 +176,59 @@ static void cfs_sanitize(cf_set_t *s)
 }
 
 /* power-on: cs from flash, if a good record is there (1), else cs stays as it is (the defaults) */
+/* Keep v2 and the 188-byte record readable by older releases. These are
+ * reserved bytes of the wire image only, never read from live chord forms.
+ * In particular, assigning a new chord may change its struct padding. */
+_Static_assert(sizeof(cf_form_t) == 6 && __builtin_offsetof(cf_form_t, add) == 2 &&
+               CF_TOP_NBTN == 11 && CF_SIDE_NBTN >= 3 && sizeof(cf_bio_prefs_t) == 8, "settings wire extension");
+/* bio8 stored an extra mode in three reserved bytes, with ROOTS as
+ * its on-disk fallback. Retire that marker without changing the record. */
+static void cfs_clear_side_tag(cf_chord_cfg_t *chord)
+{
+    for (unsigned i = 0; i < 3; i++)
+        ((uint8_t *)&chord->side[i])[1] = 0;
+}
+static uint32_t cfs_snapshot(void)
+{
+    memcpy(&cf_rec.s, &cs, sizeof cs);
+    if (bio_pref.unlocked) {
+        uint8_t wire[11] = {'B', 'T', (uint8_t)(cs.arp.mode == CF_ARP_BIOTRON ? 0x81 : 1)};
+        memcpy(wire + 3, &bio_pref, sizeof bio_pref);
+        cfs_clear_side_tag(&cf_rec.s.chord);
+        for (unsigned i = 0; i < 11; i++)
+            ((uint8_t *)&cf_rec.s.chord.top[i])[1] = wire[i];
+        if (cs.arp.mode == CF_ARP_BIOTRON) cf_rec.s.arp.mode = CF_ARP_UP;
+    }
+    return cfs_fnv(&cf_rec.s, sizeof cf_rec.s);
+}
+static uint32_t cfs_current_hash(void)
+{
+    return bio_pref.unlocked ? cfs_snapshot() : cfs_fnv(&cs, sizeof cs);
+}
+static void cfs_read_bio(void)
+{
+    uint8_t wire[11];
+    for (unsigned i = 0; i < 11; i++) {
+        wire[i] = ((uint8_t *)&cs.chord.top[i])[1];
+        ((uint8_t *)&cs.chord.top[i])[1] = 0;
+    }
+    if (cs.arp.mode == CF_ARP_BIOTRON) cs.arp.mode = CF_ARP_UP;
+    if (wire[0] != 'B' || wire[1] != 'T' || (wire[2] & 0x7f) != 1) return;
+    cf_bio_prefs_t p;
+    memcpy(&p, wire + 3, sizeof p);
+    if (p.unlocked != 1 || p.taught > 1 || p.mode > BIO_KEYS || p.response > 3 || p.mute > 1 ||
+        p.style >= 16 || p.change > 100 || !p.seed || p.seed > 99) return;
+    cfs_clear_side_tag(&cs.chord);
+    bio_pref = p;
+    if ((wire[2] & 0x80u) && cs.arp.mode == CF_ARP_UP) cs.arp.mode = CF_ARP_BIOTRON;
+}
+
 static int cf_settings_load(void)
 {
     int n, rc = 0;
     uint32_t k;
     cfs_loaded = 0;
+    bio_pref = (cf_bio_prefs_t)CF_BIO_DEFAULT;
     if (cr_safe)
         return 0;
     st_check_blank(CF_SET_OBJ);
@@ -161,6 +243,12 @@ static int cf_settings_load(void)
                                                    * the tweaked pattern sounds' objects too (read later: cfk_load,
                                                    * cfps_load) */
         st_check_blank((uint32_t)OBJ_CFEDIT0 + (uint32_t)n);
+        if ((uint32_t)OBJ_CFEDIT0 + (uint32_t)n == OBJ_CFPSND) {
+            st_hdr_t h;
+            /* Tidying an old log would roll it into the new stride at boot. */
+            if (st_current(OBJ_CFPSND, &h) >= 0 && st_cfps_legacy)
+                continue;
+        }
         for (k = 0; k < 3u && st_tidy((uint32_t)OBJ_CFEDIT0 + (uint32_t)n) > 0; k++)
             fm1_wdt_feed();
     }
@@ -173,23 +261,32 @@ static int cf_settings_load(void)
         return 0;
     cs_defaults(&cs);
     memcpy(&cs, &cf_rec.s, cf_rec.size);
+    cfs_read_bio();
     cfs_sanitize(&cs);
-    cfs_saved = cfs_seen = cfs_fnv(&cs, sizeof cs);
+    cfs_saved = cfs_seen = cfs_current_hash();
     cfs_loaded = 1;
     return 1;
 }
 
-/* cs to flash (storage.c st_put; how: ST_NOERASE while the audio plays): 1 written, 0 not now (the log full: a
- * quiet moment makes room), -1 a flash error */
-static int cf_settings_write(uint32_t how)
+/* cs to flash: 1 written, 0 not now if explicitly requested with ST_NOERASE,
+ * -1 a flash error. Normal autosave can now roll a full log while playing:
+ * storage_hw.c suspends each erase, so recording need not wait for silence. */
+static void cf_settings_record(void)
 {
-    int rc;
     cf_rec.magic = CF_SET_MAGIC;
     cf_rec.version = CF_SET_VERSION;
     cf_rec.size = sizeof(cf_set_t);
-    cf_rec.s = cs;
-    cf_rec.check = cfs_fnv(&cf_rec.s, sizeof cf_rec.s);
-    if ((rc = st_put(CF_SET_OBJ, &cf_rec, sizeof cf_rec, how)) != 0)
+    cf_rec.check = cfs_snapshot();
+}
+static int cf_settings_write(uint32_t how)
+{
+    int rc;
+    st_async_drain();
+    cf_settings_record();
+    CFD_EVENT(CFD_MAIN, CFD_SAVE_BEGIN, how, cf_rec.check, sizeof cf_rec);
+    rc = st_put(CF_SET_OBJ, &cf_rec, sizeof cf_rec, how);
+    CFD_EVENT(CFD_MAIN, CFD_SAVE_END, (uint32_t)rc & 65535u, cf_rec.check, cfs_saved);
+    if (rc != 0)
         return rc == 1 ? 0 : -1;
     cfs_saved = cf_rec.check;
     cfs_tidy = 0;
@@ -229,6 +326,8 @@ typedef struct {
     cf_sref_t r[SQ_NPAT][3];                      /* the tracks: 0 CHORDS (part 0), 1 BASS (part 1), 2 LAYER (part 2) */
     uint32_t check;
 } cfps_rec_t;
+#define CFPS_OLD_SIZE (12u + SQ_OLD_NPAT * 3u * sizeof(cf_sref_t))
+_Static_assert(sizeof(cfps_rec_t) == 252u, "ten-pattern sound-reference budget");
 _Static_assert(sizeof(cfps_rec_t) <= ST_LMAX(OBJ_CFPSND), "pattern sounds: the record fits one log entry");
 static cfps_rec_t cfps;                             /* (RAM: what the patterns have) */
 static uint32_t cfps_saved, cfps_seen, cfps_changed_ms, cfps_retry_ms;
@@ -295,6 +394,18 @@ static int cfps_valid(const cfps_rec_t *r)
     return r->magic == CFPS_MAGIC && r->npat == SQ_NPAT && r->ntrk == 3u &&
            r->check == cfs_fnv(r, (uint32_t)__builtin_offsetof(cfps_rec_t, check));
 }
+/* CFR1 kept its header and references; the checksum follows npat references.
+ * Validate the stored length before reading either version's checksum. */
+static int cfps_record_valid(const cfps_rec_t *r, uint32_t len)
+{
+    uint32_t check;
+    if (len == sizeof *r)
+        return cfps_valid(r);
+    if (len != CFPS_OLD_SIZE || r->magic != CFPS_MAGIC || r->npat != SQ_OLD_NPAT || r->ntrk != 3u)
+        return 0;
+    memcpy(&check, (const uint8_t *)r + len - sizeof check, sizeof check);
+    return check == cfs_fnv(r, len - sizeof check);
+}
 /* power-on, before the sounds load (cf_ui.c cf_ui_init): what the patterns have (none kept: every track HOME's) */
 static void cfps_load(void)
 {
@@ -305,9 +416,19 @@ static void cfps_load(void)
     if (cr_safe)
         return;
     st_check_blank(OBJ_CFPSND);
-    if (st_load(OBJ_CFPSND, &r, sizeof r) == (int)sizeof r && cfps_valid(&r)) {
-        cfps = r;
-        cfps_saved = cfps_seen = r.check;
+    int len = st_load(OBJ_CFPSND, &r, sizeof r);
+    if (len > 0 && cfps_record_valid(&r, (uint32_t)len)) {
+        if (len == (int)sizeof r) {
+            cfps = r;
+            cfps_saved = cfps_seen = r.check;
+        } else {
+            /* Defaults already cleared I/J; do not copy the old checksum
+             * into pattern I's first reference. Save only after a real edit;
+             * idle tidy must not roll the old log into the new stride either. */
+            memcpy(cfps.r, r.r, SQ_OLD_NPAT * sizeof cfps.r[0]);
+            cfps.check = cfps_saved = cfps_seen = cfps_check();
+            cfps_tidy = 1;
+        }
     }
 }
 static void cfps_poll(uint32_t now, int silent)
@@ -325,8 +446,8 @@ static void cfps_poll(uint32_t now, int silent)
     quiet = silent && now - cfps_changed_ms >= CF_SET_QUIET_MS;
     if (h == cfps_saved) {
         if (!cfps_tidy && quiet) {
-            rc = st_tidy(OBJ_CFPSND);
-            cfps_tidy = rc == 0;
+            rc = cfs_background_clean(OBJ_CFPSND);
+            cfps_tidy = rc == 1;
             if (rc < 0)
                 cfps_retry_ms = now + 1000u;
         }
@@ -337,17 +458,14 @@ static void cfps_poll(uint32_t now, int silent)
     if (!quiet && felucca_dbg.last_us * 20u > HALF_FRAMES * 1000000u / FS * 17u)
         return;
     cfps.check = h;
-    rc = st_put(OBJ_CFPSND, &cfps, sizeof cfps, quiet ? 0u : ST_NOERASE);
-    if (rc == 0) {
-        cfps_saved = h;
-        cfps_tidy = 0;
-    } else {
+    if (cfs_background_put(OBJ_CFPSND, &cfps, sizeof cfps, quiet ? 0u : CFS_PLAY_HOW) < 0)
         cfps_retry_ms = now + 1000u;
-    }
 }
 static void cfps_flush(void)                       /* a backup's LIST: what is not written yet, now */
 {
-    uint32_t h = cfps_check();
+    uint32_t h;
+    st_async_drain();
+    h = cfps_check();
     cfps.check = h;
     if (h != cfps_saved && st_put(OBJ_CFPSND, &cfps, sizeof cfps, 0u) == 0) {
         cfps_saved = h;
@@ -365,7 +483,7 @@ static void cfps_flush(void)                       /* a backup's LIST: what is n
  * tweaked". A part loading a sound takes its owner's tweak with it, when made on that very sound (cfk_take; the bar
  * line's ready sound too: cf_sequi.c sq_snd_poll); one made on another sound (a user sound deleted or replaced) is
  * left. The tweak goes when its owner's sound changes (PRESETS, K2, SAVE: cfk_drop). Each store a log of 512-byte
- * entries (13 tweaks in a row with no erase), written as the settings are */
+ * entries, a tweak written as what changed (about 190 in a row with no erase; 13 before 0.6), as the settings are */
 static void cf_message(const char *s);           /* (cf_ui.c) */
 static uint32_t sq_cur_pat(void);                /* (cf_sequi.c) */
 #define CFK_MAGIC 0x314B4643u                     /* "CFK1" */
@@ -418,10 +536,71 @@ static void cfk_head(uint32_t st, const cfk_rec_t *r)   /* the store's index fro
     cfk_st[st].slot = r->slot;
     memcpy(cfk_st[st].name, r->name, sizeof cfk_st[st].name);
 }
+/* The snapshot, not the now-current UI state, is what reached flash. A sound
+ * may have been dropped or edited again while this job was in flight. */
+static void cfs_background_done(int rc)
+{
+    uint32_t obj = st_async.obj, now = fm1_ms, st;
+    if (obj == CF_SET_OBJ) {
+        if (!cfs_background_tidy)
+            CFD_EVENT(CFD_MAIN, CFD_SAVE_END, (uint32_t)rc & 65535u,
+                      ((const cf_rec_t *)st_async.data)->check, cfs_saved);
+        if (rc < 0) cfs_retry_ms = now + 1000u;
+        else if (cfs_background_tidy && rc == 1) cfs_tidy = 1;
+        else if (!cfs_background_tidy) {
+            cfs_saved = ((const cf_rec_t *)st_async.data)->check; cfs_tidy = 0;
+        }
+    } else if (obj == OBJ_CFPSND) {
+        if (rc < 0) cfps_retry_ms = now + 1000u;
+        else if (cfs_background_tidy && rc == 1) cfps_tidy = 1;
+        else if (!cfs_background_tidy) {
+            cfps_saved = ((const cfps_rec_t *)st_async.data)->check; cfps_tidy = 0;
+        }
+    } else for (st = 0; st < CFK_NST; st++) if (cfk_obj(st) == obj) {
+        if (rc < 0) {
+            cfk_retry_ms = now + 1000u;
+            /* Do not apply an older flash body under the queued sound's index. */
+            if (!cfs_background_tidy) {
+                cfk_st[st].edited = 0;
+                if (!((const cfk_rec_t *)st_async.data)->edited) cfk_st[st].drop = 1;
+            }
+        } else if (cfs_background_tidy && rc == 1) cfk_st[st].tidy = 1;
+        else if (!cfs_background_tidy) {
+            cfk_st[st].saved = ((const cfk_rec_t *)st_async.data)->check;
+            cfk_st[st].tidy = 0;                  /* preserve any later drop */
+        }
+        break;
+    }
+}
+_Static_assert(sizeof(cf_rec_t) <= ST_ASYNC_MAX && sizeof(cfps_rec_t) <= ST_ASYNC_MAX &&
+               sizeof(cfk_rec_t) <= ST_ASYNC_MAX, "autosave snapshot fits every settings record");
+static int cfk_background_write(uint32_t st, const cfk_rec_t *r, uint32_t how)
+{
+    int rc = cfs_background_put(cfk_obj(st), r, sizeof *r, how);
+    if (!rc) {
+        cfk_head(st, r);                          /* visible via st_load's pending snapshot */
+        cfk_st[st].drop = 0;
+    }
+    return rc;
+}
+/* two sound names, as strings: what lies after a name's end is no part of it (a name buffer keeps the tail of a
+ * longer one before it: "POLY KEYS" after "SYNTH BRASS" held an "S" past its end, and the tweak, written so, was not
+ * taken back at power-on) */
+static int cfk_name_eq(const char *a, const char *b)
+{
+    uint32_t i;
+    for (i = 0; i < sizeof ((cf_snd_t *)0)->name; i++) {
+        if (a[i] != b[i])
+            return 0;
+        if (!a[i])
+            return 1;
+    }
+    return 1;
+}
 static int cfk_same(uint32_t st, const cf_snd_t *m)   /* the store's tweak was made on sound m */
 {
     return cfk_st[st].edited && cfk_st[st].engine == m->engine && cfk_st[st].kind == m->kind &&
-           cfk_st[st].fk == m->fk && cfk_st[st].slot == m->slot && !memcmp(cfk_st[st].name, m->name, sizeof m->name);
+           cfk_st[st].fk == m->fk && cfk_st[st].slot == m->slot && cfk_name_eq(cfk_st[st].name, m->name);
 }
 static int cfk_find(uint32_t pat1, uint32_t part)   /* the store of an owner's tweak: -1 none */
 {
@@ -449,7 +628,8 @@ static void cfk_build(uint32_t part, cfk_rec_t *r)   /* the live part's record (
         r->kind = cf_snd[part].kind;
         r->fk = cf_snd[part].fk;
         r->slot = cf_snd[part].slot;
-        memcpy(r->name, cf_snd[part].name, sizeof r->name);
+        for (i = 0; i < sizeof r->name - 1u && cf_snd[part].name[i]; i++)   /* (the name alone: r is zeroed) */
+            r->name[i] = cf_snd[part].name[i];
         for (i = 0; i < P_COUNT; i++)
             r->p[i] = param_kept(i) ? 0 : t->p[i];
         if (d) {
@@ -583,7 +763,7 @@ static void cfk_poll(uint32_t now, int silent)
         if (s < 0) {
             if (!cfk_full[part]) {
                 cfk_full[part] = 1;
-                cf_message("8 pattern sounds tweaked:\nSAVE one to keep this");
+                cf_message("8 pattern sounds tweaked:\n[SAVE] one to keep this");
             }
             continue;
         }
@@ -592,8 +772,8 @@ static void cfk_poll(uint32_t now, int silent)
         quiet = silent && now - cfk_changed_ms[part] >= CF_SET_QUIET_MS;
         if (!quiet && felucca_dbg.last_us * 20u > HALF_FRAMES * 1000000u / FS * 17u)
             return;                               /* (over 85 %: the write waits for room) */
-        if (cfk_write((uint32_t)s, &cfk_rec, quiet ? 0u : ST_NOERASE) != 0)
-            cfk_retry_ms = now + 1000u;           /* (the log full while it sounds, or a flash error) */
+        if (cfk_background_write((uint32_t)s, &cfk_rec, quiet ? 0u : CFS_PLAY_HOW) != 0)
+            cfk_retry_ms = now + 1000u;           /* flash error */
         return;
     }
     for (st = 0; st < CFK_NST; st++) {
@@ -605,16 +785,16 @@ static void cfk_poll(uint32_t now, int silent)
             cfk_rec.part = cfk_st[st].part;
             cfk_rec.np = (uint8_t)P_COUNT;
             cfk_rec.check = cfs_fnv(&cfk_rec, (uint32_t)__builtin_offsetof(cfk_rec_t, check));
-            if (cfk_write(st, &cfk_rec, quiet ? 0u : ST_NOERASE) != 0)
+            if (cfk_background_write(st, &cfk_rec, quiet ? 0u : CFS_PLAY_HOW) != 0)
                 cfk_retry_ms = now + 1000u;
             return;
         }
         if (!cfk_st[st].tidy && quiet) {
-            rc = st_tidy(cfk_obj(st));
-            cfk_st[st].tidy = rc == 0;
+            rc = cfs_background_clean(cfk_obj(st));
+            cfk_st[st].tidy = rc == 1;
             if (rc < 0)
                 cfk_retry_ms = now + 1000u;
-            if (rc)
+            if (rc != 1)
                 return;
         }
     }
@@ -622,12 +802,19 @@ static void cfk_poll(uint32_t now, int silent)
 /* a backup's LIST: what is not written yet, now */
 static void cfk_flush(void)
 {
-    uint32_t part;
+    uint32_t part, st;
+    st_async_drain();
     for (part = 0; part < 3u; part++) {
         int s;
         cfk_build(part, &cfk_rec);
         if (cfk_rec.edited && (s = cfk_store_for(part)) >= 0 && cfk_rec.check != cfk_st[s].saved)
             (void)cfk_write((uint32_t)s, &cfk_rec, 0u);
+    }
+    for (st = 0; st < CFK_NST; st++) if (cfk_st[st].drop) {
+        memset(&cfk_rec, 0, sizeof cfk_rec);
+        cfk_rec.magic = CFK_MAGIC; cfk_rec.part = cfk_st[st].part; cfk_rec.np = (uint8_t)P_COUNT;
+        cfk_rec.check = cfs_fnv(&cfk_rec, (uint32_t)__builtin_offsetof(cfk_rec_t, check));
+        (void)cfk_write(st, &cfk_rec, 0u);
     }
 }
 
@@ -642,21 +829,24 @@ static void settings_poll(void)
         cfs_sound_ms = now;
     if (cs.arp_keep != cu.arp_on)                 /* (the ARP's on / off, kept: cf_ui.c cf_ui_init) */
         cs.arp_keep = cu.arp_on;
-    h = cfs_fnv(&cs, sizeof cs);
+    h = cfs_current_hash();
     if (h != cfs_seen) {
         cfs_seen = h;
         cfs_changed_ms = now;
     }
-    cfk_poll(now, now - cfs_sound_ms >= CF_SET_SILENT_MS);   /* (the sounds' edits) */
-    cfps_poll(now, now - cfs_sound_ms >= CF_SET_SILENT_MS);   /* (the patterns' own sounds) */
+    if (st_async_busy()) { st_async_poll(); return; }
+    cfk_poll(now, h == cfs_saved && cfps_check() == cfps_saved && now - cfs_sound_ms >= CF_SET_SILENT_MS);   /* (the sounds' edits) */
+    if (st_async_busy()) return;
+    cfps_poll(now, h == cfs_saved && now - cfs_sound_ms >= CF_SET_SILENT_MS);   /* (the patterns' own sounds) */
+    if (st_async_busy()) return;
     if (cfs_retry_ms && (int32_t)(now - cfs_retry_ms) < 0)
         return;                                   /* (a flash error, or the log full: once more a second later) */
     cfs_retry_ms = 0;
     quiet = now - cfs_changed_ms >= CF_SET_QUIET_MS && now - cfs_sound_ms >= CF_SET_SILENT_MS;
     if (h == cfs_saved) {
         if (!cfs_tidy && quiet) {
-            rc = st_tidy(CF_SET_OBJ);
-            cfs_tidy = rc == 0;
+            rc = cfs_background_clean(CF_SET_OBJ);
+            cfs_tidy = rc == 1;
             if (rc < 0)
                 cfs_retry_ms = now + 1000u;
         }
@@ -666,7 +856,8 @@ static void settings_poll(void)
         return;
     if (!quiet && felucca_dbg.last_us * 20u > HALF_FRAMES * 1000000u / FS * 17u)
         return;                                   /* (over 85 %: audio.c sheds voices; the write waits for room) */
-    if (cf_settings_write(quiet ? 0u : ST_NOERASE) <= 0)
+    cf_settings_record();
+    if (cfs_background_put(CF_SET_OBJ, &cf_rec, sizeof cf_rec, quiet ? 0u : CFS_PLAY_HOW) < 0)
         cfs_retry_ms = now + 1000u;
 }
 

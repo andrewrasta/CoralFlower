@@ -119,7 +119,7 @@ static uint16_t smk_pad_own;                  /* bit: the pad's hit went to smk_
 
 #define SMK_TRIM_FLASH 0xC1000u   /* USRTRIM: the factory calibration record ("trimdat"), never written here */
 /* 5-point velocity curves (trimdata, flash 0xC1000: +0x08 16 pads x 5 u16, +0xA8 37 keys x 5 u16) */
-static uint16_t smk_trim_pad[SMK_NPAD][5], smk_trim_key[FM1_NKEY][5];
+static uint16_t smk_trim_pad[SMK_NPAD][5] __attribute__((section(".pool"))), smk_trim_key[FM1_NKEY][5] __attribute__((section(".pool")));
 
 /* ------------------------------------------------------------------ state --- */
 static volatile struct {
@@ -129,6 +129,7 @@ static volatile struct {
     uint32_t pressed, released;  /* button edges since the last fm1_input_edges() */
     uint32_t notes_pressed;      /* note-key press edges since the last fm1_input_note_edges() */
     uint32_t note_t0[27];        /* fm1_ticks() of each note key's first contact (a pad: its hit) */
+    uint32_t btn_t0[FM1_NBTN];   /* fm1_ticks() of each button's press */
     uint64_t keys;               /* all 37 keybed keys: bit k = key k (0 = lowest C) */
     uint8_t key_vel[FM1_NKEY];   /* MIDI velocity 1..127 of each key's last press (a pad: its white key's) */
     uint8_t raw[FM1_NCOL];       /* last frame, rows packed, 1 = closed */
@@ -385,9 +386,10 @@ static void smk__buttons(void)
             continue;
         *c = 0;
         fm1_in.buttons ^= bit;
-        if (!on)
+        if (!on) {
             fm1_in.pressed |= bit;
-        else
+            fm1_in.btn_t0[i] = fm1_ticks();
+        } else
             fm1_in.released |= bit;
     }
 }

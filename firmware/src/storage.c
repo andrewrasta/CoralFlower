@@ -49,6 +49,8 @@ enum { OBJ_SETTINGS, OBJ_PROJECT0, OBJ_UPRESET0 = OBJ_PROJECT0 + 4, OBJ_FM6BANK 
        OBJ_CFPSND,                             /* .. the patterns' own sounds (0.5, cf_settings.c): 0xCA000 / 0xCB000 */
        OBJ_CFTWK0,                             /* .. eight tweaked pattern sounds (0.5, cf_settings.c): 0xCC000 .. 0xDBFFF */
        OBJ_CFTWK7 = OBJ_CFTWK0 + 7,
+       OBJ_CFBLE,                             /* device-local radio identity/bonds, A0000/A1000; no musical backup */
+       OBJ_CFSEQ6,                            /* seventh chunk: A2000/A3000, existing IDs stay fixed */
 #endif
        OBJ_COUNT
 #endif
@@ -68,20 +70,27 @@ static int st_read(uint32_t off, void *dst, uint32_t n);
 #endif
 static int st_erase(uint32_t off);
 static int st_prog(uint32_t off, const void *src, uint32_t n);
+#ifdef ST_ASYNC
+static void st_async_drain(void);
+static int st_async_cached(uint32_t obj, void *dst, uint32_t max);
+#endif
 
-static uint32_t st_crc32(const void *p, uint32_t n)   /* zlib CRC-32, 4 bits per step */
+static uint32_t st_crc32_more(uint32_t c, const void *p, uint32_t n)   /* unfinalized CRC, 4 bits per step */
 {
     static const uint32_t T[16] = {
         0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu, 0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
         0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu, 0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu};
     const uint8_t *b = p;
-    uint32_t c = 0xFFFFFFFFu;
     while (n--) {
         c ^= *b++;
         c = (c >> 4) ^ T[c & 15u];
         c = (c >> 4) ^ T[c & 15u];
     }
-    return ~c;
+    return c;
+}
+static uint32_t st_crc32(const void *p, uint32_t n)
+{
+    return ~st_crc32_more(0xFFFFFFFFu, p, n);
 }
 
 #if BOARD_SMK37
@@ -104,17 +113,21 @@ static uint32_t st_crc32(const void *p, uint32_t n)   /* zlib CRC-32, 4 bits per
 #define ST_SMK_SEQ_SECTORS 12u
 #define ST_SMK_TWK 0xCE000u                    /* the eight tweaked pattern sounds, in USRFLASH */
 #define ST_SMK_TWK_SECTORS 16u
+#define ST_SMK_EXTRA 0xDE000u                  /* v8.1: OBJ_CFBLE (2) + OBJ_CFSEQ6 (2) in USRFLASH */
+#define ST_SMK_EXTRA_SECTORS 4u
 /* every place of CoralFlower's data on the SMK (base, sectors): the owner check clears these */
 static const uint32_t ST_SMK_REGIONS[][2] = {{ST_SMK_BASE, ST_SMK_SECTORS}, {ST_SMK_HIGH, ST_SMK_HIGH_SECTORS},
-                                             {ST_SMK_SEQ, ST_SMK_SEQ_SECTORS}, {ST_SMK_TWK, ST_SMK_TWK_SECTORS}};
+                                             {ST_SMK_SEQ, ST_SMK_SEQ_SECTORS}, {ST_SMK_TWK, ST_SMK_TWK_SECTORS},
+                                             {ST_SMK_EXTRA, ST_SMK_EXTRA_SECTORS}};
 #if defined(CF_LOOP_STORE) && !FELUCCA_CZ
-_Static_assert(OBJ_COUNT == 27u && OBJ_CFTWK7 + 1u == OBJ_COUNT, "SMK store: a new object needs a place");
+_Static_assert(OBJ_COUNT == 29u && OBJ_CFSEQ6 + 1u == OBJ_COUNT, "SMK store: a new object needs a place");
 #endif
 _Static_assert(ST_SMK_BASE + ST_SMK_SECTORS * ST_SECTOR == 0xAF000u, "SMK store: the objects end at the owner tag");
 _Static_assert(ST_SMK_HIGH >= 0xAF000u + ST_SECTOR && ST_SMK_HIGH + ST_SMK_HIGH_SECTORS * ST_SECTOR <= 0xBB000u,
                "SMK store: past FL_DATA");
 _Static_assert(ST_SMK_SEQ >= 0xC2000u && ST_SMK_SEQ + ST_SMK_SEQ_SECTORS * ST_SECTOR <= ST_SMK_TWK &&
-               ST_SMK_TWK + ST_SMK_TWK_SECTORS * ST_SECTOR <= 0xEA000u, "SMK store: past FL_SMP");
+               ST_SMK_TWK + ST_SMK_TWK_SECTORS * ST_SECTOR <= ST_SMK_EXTRA &&
+               ST_SMK_EXTRA + ST_SMK_EXTRA_SECTORS * ST_SECTOR <= 0xEA000u, "SMK store: past FL_SMP");
 static uint32_t st_sector(uint32_t obj, uint32_t copy)  /* flash offset of copy A (0) / B (1) */
 {
     copy &= 1u;
@@ -129,6 +142,10 @@ static uint32_t st_sector(uint32_t obj, uint32_t copy)  /* flash offset of copy 
         return ST_SMK_HIGH + (3u * 2u + copy) * ST_SECTOR;
     if (obj >= OBJ_CFTWK0 && obj <= OBJ_CFTWK7)
         return ST_SMK_TWK + ((obj - OBJ_CFTWK0) * 2u + copy) * ST_SECTOR;
+    if (obj == OBJ_CFBLE)
+        return ST_SMK_EXTRA + copy * ST_SECTOR;
+    if (obj == OBJ_CFSEQ6)
+        return ST_SMK_EXTRA + (2u + copy) * ST_SECTOR;
 #endif
     if (obj == OBJ_SETTINGS)
         return ST_SMK_BASE + (7u * 2u + copy) * ST_SECTOR;
@@ -210,6 +227,10 @@ static uint32_t st_sector(uint32_t obj, uint32_t copy)  /* flash offset of copy 
         return 0xA2000u + (obj - OBJ_CZBANK0) * 2u * ST_SECTOR + copy * ST_SECTOR;
 #endif
 #if defined(CF_LOOP_STORE) && !FELUCCA_CZ
+    if (obj == OBJ_CFBLE)
+        return 0xA0000u + copy * ST_SECTOR;   /* SAMPLE and CZ are disabled in CoralFlower */
+    if (obj == OBJ_CFSEQ6)
+        return 0xA2000u + copy * ST_SECTOR;
     if (obj == OBJ_CFLOOP)
         return 0xB6000u + copy * ST_SECTOR;
     if (obj >= OBJ_CFSEQ0 && obj <= OBJ_CFSEQ5)
@@ -227,7 +248,12 @@ static uint32_t st_sector(uint32_t obj, uint32_t copy)  /* flash offset of copy 
 }
 #endif /* BOARD_SMK37 */
 
+/* Main-loop scratch only; no audio interrupt or core 1 reader. */
+#if defined(CF_LOOP_STORE) && !defined(__APPLE__)
+static uint8_t st_buf[ST_PAYLOAD_MAX] __attribute__((section(".pool"), aligned(4)));
+#else
 static uint8_t st_buf[ST_PAYLOAD_MAX] __attribute__((aligned(4)));
+#endif
 
 /* Some objects keep a log (CoralFlower: its settings, ST_LOG_OBJ, the sounds' unsaved edits, OBJ_CFEDIT0..2, and the
  * patterns' own sounds, OBJ_CFPSND; written half a second after a change while the audio plays). Entries of S bytes
@@ -237,23 +263,73 @@ static uint8_t st_buf[ST_PAYLOAD_MAX] __attribute__((aligned(4)));
  * entries a copy for the settings, 7 for an edit. A save appends to the current copy's next erased entry: page
  * programs of about 1 ms, no erase. When none is left, it opens the other copy at entry 0, if that copy is erased.
  * Only that needs an erase (about 45 ms of silence), so the caller picks a quiet moment for it (st_tidy). The current
- * copy is the one whose entry 0 is newer, as older firmware picks it; in it the last intact entry wins */
+ * copy is the one whose entry 0 is newer, as older firmware picks it; in it the last intact entry wins.
+ *
+ * 0.6: a change is written as what changed (the owner, "А сохранять без затормаживания нельзя?", "Да, делаем": about
+ * 200 changes before an erase, not 29). After the newest whole entry, to the copy's end, sit delta records of 32 bytes
+ * (st_drec_t), each a few runs of changed bytes; a change takes one to ST_DMAX of them, numbered, the last marked, and
+ * counts only whole (a record torn or missing: the change before it stands). They apply to the whole entry before
+ * them (bseq: its seq); a bigger change is a whole entry again, in the next erased one. A record starts with a byte that
+ * is no magic's, so older firmware sees an entry it cannot read: it skips it, never writes into it, and takes the
+ * newest whole entry (the state of the last quiet moment, when st_tidy wrote it whole into entry 0). Records are
+ * written one after another, each inside a page, read back before the save counts */
 #ifdef ST_LOG_OBJ
-#define ST_LOGGED(obj) ((obj) == (uint32_t)(ST_LOG_OBJ) || ((obj) >= OBJ_CFEDIT0 && (obj) <= OBJ_CFTWK7))
-#define ST_LSZ(obj) ((obj) == (uint32_t)(ST_LOG_OBJ) || (obj) == OBJ_CFPSND ? 256u : 512u)
+/* the old looper's object keeps the drum machine's record since 0.6 (cf_dmui.c), a log of 256-byte entries too, once
+ * no loop of 0.3.1 waits in it (dm_load: such a loop's record is longer than an entry) */
+static uint8_t st_loop_log;
+#define ST_LOGGED(obj) ((obj) == (uint32_t)(ST_LOG_OBJ) || ((obj) >= OBJ_CFEDIT0 && (obj) <= OBJ_CFTWK7) || \
+                        ((obj) == OBJ_CFLOOP && st_loop_log))
+#define ST_LSZ(obj) ((obj) == (uint32_t)(ST_LOG_OBJ) || (obj) == OBJ_CFLOOP ? 256u : 512u)
 #else
 #define ST_LOGGED(obj) 0
 #define ST_LSZ(obj) 256u
 #endif
+/* Read old 256-byte pattern-sound logs before migrating to 512-byte entries.
+ * The selected copy owns this main-loop-only geometry until the next lookup.
+ * New entry-zero headers mark their stride, even for an empty restored object. */
+#ifdef ST_LOG_OBJ
+static uint8_t st_cfps_legacy;
+#define ST_RLSZ(obj) ((obj) == OBJ_CFPSND && st_cfps_legacy ? 256u : ST_LSZ(obj))
+static uint32_t st_write_how(uint32_t obj, uint32_t how)
+{
+    if (obj == OBJ_CFPSND && st_cfps_legacy) {
+        st_cfps_legacy = 0;
+        how |= 2u;                              /* ST_ROLL: new geometry starts in the other copy */
+    }
+    return how;
+}
+#define ST_STRIDE_MARK(obj) ((obj) == OBJ_CFPSND ? 512u : 0xFFFFFFFFu)
+#else
+#define ST_RLSZ(obj) ST_LSZ(obj)
+#define st_write_how(obj, how) (how)
+#define ST_STRIDE_MARK(obj) 0xFFFFFFFFu
+#endif
 #define ST_LOG_MAX (256u - (uint32_t)sizeof(st_hdr_t))          /* the settings' entry */
 #define ST_LMAX(obj) (ST_LSZ(obj) - (uint32_t)sizeof(st_hdr_t))  /* an entry's payload, at most */
-static uint32_t st_ln(uint32_t obj) { return (ST_SECTOR - 256u) / ST_LSZ(obj); }   /* entries a copy */
-static uint32_t st_entry(uint32_t obj, uint32_t e) { return e ? 256u + e * ST_LSZ(obj) : 0u; }   /* an entry's header .. */
+static uint32_t st_ln(uint32_t obj) { return (ST_SECTOR - 256u) / ST_RLSZ(obj); }   /* entries a copy */
+static uint32_t st_write_entry(uint32_t obj, uint32_t e) { return e ? 256u + e * ST_LSZ(obj) : 0u; }
+static uint32_t st_entry(uint32_t obj, uint32_t e) { return e ? 256u + e * ST_RLSZ(obj) : 0u; }   /* an entry's header .. */
 static uint32_t st_data(uint32_t obj, uint32_t e)                                                 /* .. its payload */
 {
     return e ? st_entry(obj, e) + (uint32_t)sizeof(st_hdr_t) : ST_PAYLOAD_OFF;
 }
 static uint32_t st_cur_e, st_at;                       /* st_current's find: its entry, its payload's flash offset */
+static uint32_t st_cur_d;                              /* .. the changes on it (0: none, st_at's bytes are the record) */
+#ifdef ST_LOG_OBJ
+#define ST_DTAG 0xD1u                                  /* a delta record's first byte (ST_MAGIC's is 0x46) */
+#define ST_DPAY 20u
+#define ST_DMAX 4u                                     /* records a change, at most */
+typedef struct {
+    uint8_t tag, idx;                                  /* idx: its place in the change, bit 7: the change's last */
+    uint16_t cseq;                                     /* the change's number: one more than the last one's */
+    uint32_t bseq;                                     /* the whole entry it changes: its seq */
+    uint8_t pay[ST_DPAY];                              /* runs: offset (2 bytes, low first), length, the bytes; a length 0 ends */
+    uint32_t crc;                                      /* st_crc32 of what is above */
+} st_drec_t;
+_Static_assert(sizeof(st_drec_t) == 32u, "storage: a delta record's layout");
+static uint32_t st_dnext;                              /* st_current's find: where its next record goes (0: no room) */
+static uint16_t st_dcseq;                              /* .. the last record's change number */
+#endif
 
 /* the copies known to be erased (all 0xFF): a save into one needs no erase. Bit obj * 2 + copy; RAM: unknown (0) at
  * power-on, set by st_check_blank or st_tidy, cleared by a save into it */
@@ -274,7 +350,7 @@ static int st_head(uint32_t obj, uint32_t copy, uint32_t e, st_hdr_t *h)   /* co
         return -1;
     if (st_read(st_sector(obj, copy) + st_entry(obj, e), h, sizeof *h))
         return -1;
-    if (h->magic != ST_MAGIC || h->type != obj || h->slot != copy || h->len > (e ? ST_LMAX(obj) : ST_PAYLOAD_MAX) ||
+    if (h->magic != ST_MAGIC || h->type != obj || h->slot != copy || h->len > (e ? ST_RLSZ(obj) - (uint32_t)sizeof(st_hdr_t) : ST_PAYLOAD_MAX) ||
         (e && h->rsv[0] != e) || h->hcrc != st_crc32(h, sizeof *h - 4u))
         return -1;
     return 0;
@@ -287,12 +363,87 @@ static int st_body(uint32_t obj, uint32_t copy, uint32_t e, const st_hdr_t *h)  
     return 0;
 }
 
+#ifdef ST_LOG_OBJ
+/* a change's records r[0 .. n - 1] onto the record in st_buf (len bytes): 0, or -1 (a run outside it: nothing done) */
+static int st_dapply_to(const st_drec_t *r, uint32_t n, uint32_t len, uint8_t *dst)
+{
+    uint32_t pass, k, p, off, m, i;
+    for (pass = 0; pass < 2u; pass++)                  /* (every run checked first, then applied) */
+        for (k = 0; k < n; k++)
+            for (p = 0; p + 3u <= ST_DPAY && (m = r[k].pay[p + 2u]) != 0; p += 3u + m) {
+                off = (uint32_t)r[k].pay[p] | (uint32_t)r[k].pay[p + 1u] << 8;
+                if (p + 3u + m > ST_DPAY || off + m > len)
+                    return -1;
+                for (i = 0; pass && i < m; i++)
+                    dst[off + i] = r[k].pay[p + 3u + i];
+            }
+    return 0;
+}
+
+static int st_dapply(const st_drec_t *r, uint32_t n, uint32_t len)
+{
+    return st_dapply_to(r, n, len, st_buf);
+}
+
+/* the changes after whole entry e of a copy, onto its record in st_buf (*h its header; its crc becomes the result's):
+ * st_cur_d, st_dnext, st_dcseq. A record that is not erased but not intact (torn, or a torn whole entry's bytes)
+ * drops the change it is in; the next record goes after the last one not erased */
+static void st_deltas(uint32_t obj, uint32_t copy, uint32_t e, st_hdr_t *h)
+{
+    union { uint8_t b[256]; st_drec_t r[8]; } c;
+    st_drec_t g[ST_DMAX];                              /* (a change's records, until its last) */
+    uint32_t at = st_sector(obj, copy) + st_entry(obj, e + 1u), end = st_sector(obj, copy) + ST_SECTOR, gn = 0, j, i, k;
+    st_dnext = at;
+    st_dcseq = 0;
+    for (; at < end; at += sizeof c.b) {
+        if (st_read(at, c.b, sizeof c.b)) {
+            st_dnext = end;                            /* (unread: no change goes after it) */
+            break;
+        }
+        for (j = 0; j < 8u; j++) {
+            const st_drec_t *r = &c.r[j];
+            for (i = 0; i < 32u && c.b[j * 32u + i] == 0xFFu; i++)
+                ;
+            if (i == 32u) {                            /* (erased) */
+                gn = 0;
+                continue;
+            }
+            st_dnext = at + (j + 1u) * 32u;
+            if (r->tag != ST_DTAG || r->bseq != h->seq || r->crc != st_crc32(r, sizeof *r - 4u)) {
+                gn = 0;
+                continue;
+            }
+            st_dcseq = r->cseq;
+            k = r->idx & 127u;
+            if (!k)
+                gn = 0;
+            else if (k != gn || r->cseq != g[0].cseq || gn >= ST_DMAX) {
+                gn = 0;                                /* (a change's middle without its start) */
+                continue;
+            }
+            g[gn++] = *r;
+            if (r->idx & 128u) {
+                if (st_dapply(g, gn, h->len) == 0)
+                    st_cur_d++;
+                gn = 0;
+            }
+        }
+    }
+    if (st_cur_d)
+        h->crc = st_crc32(st_buf, h->len);
+}
+#endif
+
 /* a copy's newest intact record, *h its valid entry 0 on the way in: 0, the payload in st_buf, *h, st_cur_e, st_at
- * set. A log entry counts only when it is newer than entry 0 */
+ * set. A log entry counts only when it is newer than entry 0. The changes written after it go onto it (st_deltas) */
 static int st_newest(uint32_t obj, uint32_t copy, st_hdr_t *h)
 {
     uint32_t e;
     st_hdr_t x;
+#ifdef ST_LOG_OBJ
+    if (obj == OBJ_CFPSND)
+        st_cfps_legacy = h->rsv[1] != 512u && h->len <= 224u;
+#endif
     for (e = ST_LOGGED(obj) ? st_ln(obj) - 1u : 0u; e; e--)
         if (st_head(obj, copy, e, &x) == 0 && x.seq - h->seq - 1u < 0x80000000u && st_body(obj, copy, e, &x) == 0)
             break;
@@ -302,6 +453,11 @@ static int st_newest(uint32_t obj, uint32_t copy, st_hdr_t *h)
         return -1;
     st_cur_e = e;
     st_at = st_sector(obj, copy) + st_data(obj, e);
+    st_cur_d = 0;
+#ifdef ST_LOG_OBJ
+    if (ST_LOGGED(obj))
+        st_deltas(obj, copy, e, h);
+#endif
     return 0;
 }
 
@@ -335,6 +491,10 @@ static int st_load(uint32_t obj, void *dst, uint32_t max)
 {
     uint32_t i;
     st_hdr_t h;
+#ifdef ST_ASYNC
+    int cached = ST_BLOCKED() ? -1 : st_async_cached(obj, dst, max);
+    if (cached != -2) return cached;
+#endif
     if (ST_BLOCKED() || obj >= OBJ_COUNT || st_current(obj, &h) < 0 || h.len > max)
         return -1;
     for (i = 0; i < h.len; i++)
@@ -367,15 +527,100 @@ static uint32_t st_free(uint32_t obj, uint32_t copy, uint32_t e)
 #endif
 #define ST_NOERASE 1u                                  /* st_put: no erase (the audio plays): 1 back if only one would make room */
 #define ST_ROLL 2u                                     /* .. entry 0 of the other copy (what older firmware reads) */
-/* a save: 0 written (and read back), 1 not now (ST_NOERASE), < 0 a flash error */
+#define ST_WHOLE 4u                                    /* .. a whole entry, not a change (a backup reads it in one piece) */
+
+#ifdef ST_LOG_OBJ
+/* a logged object's save as a change onto the current record (st_current's, in st_buf; *h its header): 0 written (and
+ * read back), 1 it does not fit (too big, or no room after the last record: a whole entry then), < 0 a flash error.
+ * The runs: the bytes that differ, two closer than a run's head (3 bytes) taken as one */
+static int st_dprepare_from(uint32_t obj, int cur, const st_hdr_t *h, const uint8_t *s, uint32_t len,
+                            st_drec_t r[ST_DMAX], const uint8_t *old, uint32_t at, uint16_t cseq)
+{
+    uint32_t n = 0, p = 0, i, j, k, m, end = st_sector(obj, (uint32_t)cur) + ST_SECTOR;
+    for (i = 0; i < sizeof(st_drec_t) * ST_DMAX; i++)
+        ((uint8_t *)r)[i] = 0;
+    for (i = 0; i < len; i++) {
+        if (s[i] == old[i])
+            continue;
+        for (k = j = i + 1u; j < len && j < k + 3u; j++)
+            if (s[j] != old[j])
+                k = j + 1u;                            /* (the run: i .. k - 1) */
+        while (i < k) {
+            if (p + 4u > ST_DPAY) {                    /* (no room for a byte more: the next record) */
+                if (++n >= ST_DMAX)
+                    return -1;
+                p = 0;
+            }
+            m = k - i < ST_DPAY - p - 3u ? k - i : ST_DPAY - p - 3u;
+            r[n].pay[p] = (uint8_t)i;
+            r[n].pay[p + 1u] = (uint8_t)(i >> 8);
+            r[n].pay[p + 2u] = (uint8_t)m;
+            for (j = 0; j < m; j++)
+                r[n].pay[p + 3u + j] = s[i + j];
+            p += 3u + m;
+            i += m;
+        }
+        i = k - 1u;
+    }
+    if (!n && !p)
+        return 0;                                      /* (nothing changed) */
+    n++;
+    if (at < end - ST_SECTOR || at > end || n * 32u > end - at)
+        return -1;
+    for (j = 0; j < n; j++) {
+        r[j].tag = (uint8_t)ST_DTAG;
+        r[j].idx = (uint8_t)(j | (j + 1u == n ? 128u : 0u));
+        r[j].cseq = (uint16_t)(cseq + 1u);
+        r[j].bseq = h->seq;
+        r[j].crc = st_crc32(&r[j], sizeof r[j] - 4u);
+    }
+    return (int)n;
+}
+static int st_dprepare(uint32_t obj, int cur, const st_hdr_t *h, const uint8_t *s, uint32_t len,
+                       st_drec_t r[ST_DMAX])
+{
+    return st_dprepare_from(obj, cur, h, s, len, r, st_buf, st_dnext, st_dcseq);
+}
+static int st_dput(uint32_t obj, int cur, const st_hdr_t *h, const uint8_t *s, uint32_t len, uint32_t how)
+{
+    st_drec_t r[ST_DMAX];
+    uint32_t at = st_dnext, i, j;
+    int rc, n = st_dprepare(obj, cur, h, s, len, r);
+    st_hdr_t chk;
+    if (n <= 0) return n < 0 ? 1 : 0;
+    for (j = 0; j < n; j++) {
+        if (how & ST_NOERASE)
+            ST_PROG_SYNC();
+        if ((rc = st_prog(at + j * 32u, &r[j], sizeof r[j])) != 0)
+            return rc;
+    }
+    if (st_current(obj, &chk) != cur || chk.len != len)   /* read back: the record now is what was asked */
+        return -7;
+    for (i = 0; i < len; i++)
+        if (st_buf[i] != s[i])
+            return -7;
+    return 0;
+}
+#endif
+/* a save: 0 written (and read back), 1 not now (ST_NOERASE), < 0 a flash error. A logged object's goes as a change
+ * when it fits (st_dput), else whole */
 static int st_put(uint32_t obj, const void *src, uint32_t len, uint32_t how)
 {
     uint32_t seq, copy, e = 0, base, off, n;
     int cur, rc;
     st_hdr_t h;
+#ifdef ST_ASYNC
+    st_async_drain();
+#endif
     if (ST_BLOCKED() || obj >= OBJ_COUNT || len > ST_PAYLOAD_MAX)
         return -1;
     cur = st_current(obj, &h);
+    how = st_write_how(obj, how);
+#ifdef ST_LOG_OBJ
+    if (ST_LOGGED(obj) && cur >= 0 && !(how & (ST_ROLL | ST_WHOLE)) && len == h.len &&
+        (rc = st_dput(obj, cur, &h, (const uint8_t *)src, len, how)) != 1)
+        return rc;                                     /* (the change written, or a flash error) */
+#endif
     seq = cur < 0 ? 0u : h.seq;
     copy = cur == 0 ? 1u : 0u;                         /* the other copy (none current: an erased one, if any) .. */
     if (cur < 0 && !st_is_blank(obj, 0) && st_is_blank(obj, 1))
@@ -410,7 +655,7 @@ static int st_put(uint32_t obj, const void *src, uint32_t len, uint32_t how)
     h.len = len;
     h.crc = st_crc32(st_buf, len);
     h.rsv[0] = e ? e : 0xFFFFFFFFu;
-    h.rsv[1] = 0xFFFFFFFFu;
+    h.rsv[1] = ST_STRIDE_MARK(obj);
     h.hcrc = st_crc32(&h, sizeof h - 4u);
     if (how & ST_NOERASE)
         ST_PROG_SYNC();
@@ -455,17 +700,21 @@ static void st_check_blank(uint32_t obj)
     }
 }
 
-/* a quiet moment's work on a logged object (each erase holds the audio ~45 ms): the newest record moved to entry 0 of
- * the other copy, where older firmware reads it, then the copy left behind erased for the next saves. One step a
+/* a quiet moment's work on a logged object (each erase holds the audio ~45 ms): the newest record (with its changes)
+ * moved whole to entry 0 of the other copy, where older firmware reads it, then the copy left behind erased for the
+ * next saves. One step a
  * call: 1 one done, 0 nothing left, < 0 a flash error. The newest record stays readable at every point */
 static int st_tidy(uint32_t obj)
 {
     st_hdr_t h;
     uint32_t c;
     int cur;
+#ifdef ST_ASYNC
+    st_async_drain();
+#endif
     if (ST_BLOCKED() || obj >= OBJ_COUNT || (cur = st_current(obj, &h)) < 0)
         return 0;
-    if (st_cur_e)                                      /* (st_put takes it from st_buf, where st_current left it) */
+    if (st_cur_e || st_cur_d)                          /* (st_put takes it from st_buf, where st_current left it) */
         return st_put(obj, st_buf, h.len, ST_ROLL) ? -1 : 1;
     c = cur == 0 ? 1u : 0u;
     if (st_is_blank(obj, c))
@@ -475,3 +724,7 @@ static int st_tidy(uint32_t obj)
     st_set_blank(obj, c, 1);
     return 1;
 }
+
+#ifdef ST_ASYNC
+#include "storage_async.c"
+#endif

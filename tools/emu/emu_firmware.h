@@ -14,6 +14,16 @@
 #define CF_EMU 1                                      /* the device-only parts left out (cf_shim.c, cf_backup.c) and
                                                        * the palette as designed (cf_state.h: no panel correction);
                                                        * first, before cf_ui.c brings cf_state.h in */
+#define CF_UNIT 1
+#ifndef CF_BLE
+#define CF_BLE 0              /* the preview never opens a radio */
+#endif
+#include "../../firmware/src/cf_ble.h"
+#ifndef CF_EVENT_DIAG
+#define CF_EVENT_DIAG 0
+#endif
+#define UA_CAP_CHANNELS 2u
+#define FX_UA_STAGE 0                                /* as coralflower.c: capture after MASTER and the click */
 #define main hostsim_main
 #ifndef FELUCCA_SEQ
 #define FELUCCA_SEQ 0                                 /* as choralroot.c: no Felucca sequencer */
@@ -90,12 +100,23 @@ static void cf_boot_note(void);    /* as coralflower.c */
                                                          * asked (EMU_CHORUS=mono: emu_fw.c, tools/emu/classic_exact.sh) */
 #endif
 #ifndef CR_CPU1
-#define CR_CPU1 1                                     /* as choralroot.c: the bass part as the second core's job; here the
-                                                         * stub core (firmware/src/cr_cpu1.h) runs it when handed */
+#define CR_CPU1 1                                     /* as coralflower.c: the second core's job; here the stub core
+                                                         * (firmware/src/cr_cpu1.h) runs it when handed */
 #endif
+#ifndef CR_C1_OFF_DEFAULT
+#define CR_C1_OFF_DEFAULT 0                           /* as coralflower.c: the second core from power-on */
+#endif
+#define CR_C1_PARTS (1u << 0)                         /* as coralflower.c: core 1 renders the chords alone */
+#ifndef CF_NO_FX_PIPE
+#define CF_FX_PIPE 1                                  /* as coralflower.c (-DCF_NO_FX_PIPE: the chain in its block) */
+#endif
+#ifndef CF_CHORD_POLY
+#define CF_CHORD_POLY 12u                             /* as coralflower.c */
+#endif
+#define CF_PART_POLY 8u
 #define mix_block fx_mix_block                        /* fx.c's mix; audio.c gets ChoralRoot's below */
 #ifndef FM6_POLY
-#define FM6_POLY 8                                    /* as choralroot.c: FM6 capped at 8 voices (docs/FM6.md) */
+#define FM6_POLY 12                                   /* as coralflower.c: the chords' 12 (voice.c caps the others) */
 #endif
 #define CF_FX_OWN 1                                   /* as coralflower.c: CoralFlower's effects chain (cf_fx.c) */
 #define FM6_PLAIN_NAMES 1                             /* as coralflower.c: "PAD", not "FM PAD" (eng_fm6.c) */
@@ -110,21 +131,14 @@ static void cf_fx_chain(int32_t *l, int32_t *r, uint32_t n);
 
 /* ------------------------------------------------------- the emulator HAL --- */
 #include "emu_hal_fw.h"
+#include "../../firmware/src/cf_diag.c"
 #include "../../firmware/src/cf_fx.c"
 /* ------------------------------------------------- the instrument --- */
-#define CF_UNIT 1
 #include "../../firmware/src/cf_theory.c"
 #include "../../firmware/src/cf_chord.c"
 #include "../../firmware/src/cf_play.c"
 #include "../../firmware/src/cf_out.c"
-static void mix_block(int32_t *out, uint32_t n)        /* the audio ISR's block: the player first, then the mix */
-{
-    CR_PROF_START();
-    cf_audio_block(n);
-    fx_mix_block(out, n);
-    cf_click_mix(out, n);
-    CR_PROF(CRP_MASTER);
-}
+#include "../../firmware/src/cf_fxq.c"              /* mix_block: as coralflower.c */
 #include "../../firmware/src/audio.c"                 /* fm1_alnk0_irq: the audio ISR, called per block */
 
 /* --------------------------------------------------------------------- UI --- */
@@ -140,15 +154,20 @@ static void mix_block(int32_t *out, uint32_t n)        /* the audio ISR's block:
 #endif
 #include "../../firmware/src/gfx.c"
 #include "../../firmware/src/panel.c"
+#define ST_ASYNC 1
 #include "../../firmware/src/storage.c"
 #include "../../firmware/src/cr_bank.c"               /* upreset.c (the flash file), the pools per engine */
 #include "../../firmware/src/flora/flora_canvas.c"
 #include "../../firmware/src/flora/flora.c"
-#define CF_PUMP() cf_ui_pump()
+/* Keep autosave progressing during long draws too; no full UI reentry. */
+#ifndef CF_PUMP
+#define CF_PUMP() do { cf_ui_pump(); st_async_poll(); } while (0)
+#endif
 static void cf_ui_pump(void);
 #include "../../firmware/src/cf_fb.c"
 #include "../../firmware/src/cf_sound.c"
 #include "../../firmware/src/cf_state.h"
+#include "../../firmware/src/cf_usb_host.h"
 #include "../../firmware/src/cf_draw.c"
 #include "../../firmware/src/cf_settings.c"
 #include "../../firmware/src/cf_ui.c"
@@ -162,3 +181,7 @@ static void cf_ui_pump(void);
 #define CRB_UPDATE_SCREEN(t) printf("update: screen '%s'\n", (t))
 #define CRB_UBOOT_GO() do { printf("restart: ROM USB boot\n"); fflush(stdout); exit(0); } while (0)
 #include "../../firmware/src/cf_shim.c"
+#include "../../firmware/src/cf_usb_host.c"
+
+static int cf_ble_quiet(void) { return !cf_usb_host_busy(); }
+#include "../../firmware/src/cf_ble.c"

@@ -7,6 +7,7 @@
  * engine or the SAMPLE engine's PERC set (General MIDI map) on any part.
  * Sections: sizes, parameters, voices and engines, tracks and the song, system. */
 #include <stdint.h>
+#include "cf_diag.h"
 
 /* ------------------------------------------------------------ sizes --- */
 #define NVOICE 16                /* voice slots per part (FM6 plays Dexed's 16; Melodee's voice model) */
@@ -79,9 +80,13 @@
 #define FELUCCA_PHYS 1           /* the PHYS engine (eng_phys.c, phys_dsp.c, phys_symp.c), engine 9; ChoralRoot: 0 since 0.18,
                                   * engine 9 retired (its records load as the VA's init sound, as the five's above) */
 #endif
+#if defined(FELUCCA_CZ) && FELUCCA_CZ
+#error "FELUCCA_CZ: CoralFlower has no CZ-1 engine (its code and ChoralRoot's unit choralroot.c left the tree in 0.5.1: the CZ-1 factory tones are Casio's, with no licence)"
+#endif
 #ifndef FELUCCA_CZ
-#define FELUCCA_CZ 0             /* Melodee's CZ-1 engine (eng_cz.c, docs/CZ1.md): engine 13 + FELUCCA_SLICE + FELUCCA_VA (14 on
-                                  * ChoralRoot); Felucca builds without it (choralroot.c, the emulator and tests/regress.c set 1) */
+#define FELUCCA_CZ 0             /* Melodee's CZ-1 engine (engine 13 + FELUCCA_SLICE + FELUCCA_VA, 14 on ChoralRoot): its code
+                                  * is not in CoralFlower's tree since 0.5.1, so always 0 here (the #if blocks it guarded are
+                                  * ChoralRoot's, kept as they were) */
 #endif
 #ifndef FELUCCA_QUAD
 #define FELUCCA_QUAD 0           /* ChoralRoot's QUAD engine (eng_quad.c, docs/QUAD.md): engine 13 + FELUCCA_SLICE + FELUCCA_VA +
@@ -199,6 +204,7 @@ enum { V_POLY, V_MONO, V_LEGATO, V_UNISON };   /* P_VOICE */
 typedef struct {
     uint8_t note, vel, gate, active;
     uint8_t stage;               /* env: 0 off, 1 attack, 2 decay/sustain, 3 release */
+    uint16_t rise;               /* remaining entrance ramp samples, in the padding after stage */
     int32_t env;                 /* Q24 */
     int32_t env_out;             /* last control-rate amplitude, Q15 */
     int32_t pitch16, pitch_cur;  /* 1/16 semitone, with glide */
@@ -365,6 +371,13 @@ typedef struct {                 /* an engine (engines.c ENGINES[]; the eng_*.c 
  * the overload guard, which silences held notes down to the lowest: "сначала играются по одной ноте" on 6-operator FM,
  * the owner, 2026-10-21 */
 static uint8_t voice_tight;
+static uint8_t voice_tight_c1;           /* (audio.c: core 1's own, with the second core) */
+#if CR_CPU1
+#define VOICE_TIGHT(t) ((t) >= trk && (t) < trk + NPART && cr_dualcore_active() && (CR_C1_PARTS >> ((t) - trk) & 1u) \
+                        ? voice_tight_c1 : voice_tight)   /* (the core that renders part t: a tail before a free voice) */
+#else
+#define VOICE_TIGHT(t) voice_tight
+#endif
 /* voice_start: what the voice it starts did just before (0 free, 1 released, 2 its key down: a steal or a move);
  * engine_t.note_on may read it */
 static uint8_t voice_was;

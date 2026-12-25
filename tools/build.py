@@ -5,6 +5,7 @@
 """Build CoralFlower (after ChoralRoot FM-1): the app, the update loader and an installable .fwsc package.
 
   tools/build.py [--release X.Y[-suffix]] [--board fm1|smk37] [--model pro|elite|mke]
+  tools/build.py --gen-only        (the generated headers alone, into build/gen: no toolchain, no SDK)
 
 The unit is firmware/src/coralflower.c (CoralFlower's single compilation unit, after ChoralRoot's choralroot.c, a
 fork of Felucca's felucca.c). Outputs in build/: coralflower.bin (app.bin: the boot stub's 0xEE0 bytes, then the app),
@@ -13,15 +14,9 @@ coralflower.elf, coralflower.dis (the app), stub/stub.{bin,elf,dis} (the boot st
 sets the version string to "CoralFlower X.Y" and writes coralflower-X.Y.fwsc and a folder release-X.Y/ with the
 package, the app (coralflower-X.Y-app.bin), SHA256SUMS and the licence files (LICENSE, LICENSING.md, LICENSES/).
 After the checks it prints the section sizes against the XIP slot and the RAM / POOL / NOINIT regions.
-
 BOARD=smk37 (or --board smk37) builds CoralFlower for the M-Vave SMK-37: -DBOARD_SMK37=1 for the app, the loader and
 the boot stub, identity SMK-37 Pro_930 (constant, as the FM-1's), the SMK flash layout (fm1pkg_make.py), the SMK
-stub's own lock (firmware/stub/stub_smk37.lock), and the package build/coralflower-smk37.fwsc
-(coralflower-smk37-X.Y.fwsc for a release). The default stays the FM-1.
-MODEL=elite / mke (or --model) with smk37: the same build under the SMK-37 Elite's or the MKE-P37's model name
-(identity SMK-37 Elite_930 / MKE-P37_930, the loader's and the update record's name too; -DSMK_MODEL), so M-Vave's
-updater still takes that unit's factory package; build/coralflower-smk37-elite.fwsc, -mke.fwsc. The boot stub holds
-the model's name in its update record: each model has its lock (stub_smk37-elite.lock, stub_smk37-mke.lock).
+stub's own lock (firmware/stub/stub_smk37.lock), and the package build/coralflower-smk37.fwsc.
 See BUILDING.md for the toolchain and the SDK.
 
 The JieLi toolchain is Linux x86-64 only. JIELI_TOOLCHAIN points at it; on
@@ -267,8 +262,18 @@ def build_stub():
 
 # ---- app
 
+def diagnostic_define(version):
+    """Detailed RAM tracing is opt-in and must never enter a stable package."""
+    value = os.environ.get("CF_EVENT_DIAG", "0")
+    if value not in ("0", "1"):
+        raise SystemExit("CF_EVENT_DIAG must be 0 or 1")
+    if value == "1" and version and not re.fullmatch(r"CoralFlower \d+\.\d+(?:\.\d+)?-rc\d+", version):
+        raise SystemExit("CF_EVENT_DIAG=1 is only allowed for an explicit -rcN diagnostic build")
+    return f"-DCF_EVENT_DIAG={value}"
+
+
 def build_app(stub):
-    flags = [*CFLAGS, *BOARD_DEFS[BOARD], "-Ifirmware/hal", "-Ifirmware/src", "-Ibuild/gen"]
+    flags = [*CFLAGS, *BOARD_DEFS[BOARD], "-Ifirmware/hal", "-Ifirmware/src", "-Ibuild/gen", diagnostic_define(VERSION)]
     for flag in ("FELUCCA_FLASH", "FELUCCA_OTA", "FELUCCA_OTA_DRYRUN", "FELUCCA_OTA_RAMONLY", "FELUCCA_CDC",
                  "FELUCCA_UART", "FELUCCA_UAC", "FELUCCA_ICONS", "FELUCCA_KEYCAPS", "FELUCCA_SLICE",
                  "FELUCCA_SLICER", "FELUCCA_FM4", "FELUCCA_SAMPLE", "FELUCCA_GRAIN", "FELUCCA_DRUM", "FELUCCA_SEQ",
@@ -321,7 +326,11 @@ def build_app(stub):
     # engine's and the looper's API this unit does not call, fm1_vec.S's weak fault handler when cr_cpu1.h has its
     # own). app.ld KEEPs crt0, .ram_text and .c1_text; the vector stubs, the ISR wrappers and the second core's entry
     # are referred to from C (fm1_irq.h, fm1_cpu1.h), so they stay
-    tc("pi32v2/bin/ld", "--gc-sections", "-e", "_start", "-T", FW / "app.ld", OUT / "crt0.o", OUT / "fm1_vec.o",
+    ld = FW / "app.ld"
+    if BOARD == "smk37":
+        ld = OUT / "app.ld"
+        ld.write_text((FW / "app.ld").read_text().replace("LENGTH = 0x8C000", "LENGTH = 0x96000"))
+    tc("pi32v2/bin/ld", "--gc-sections", "-e", "_start", "-T", ld, OUT / "crt0.o", OUT / "fm1_vec.o",
        OUT / "fm1_isr.o", OUT / "fm1_cpu1.o", OUT / f"{UNIT}.o", "-o", elf)
     for sect in ("text.bin", "data.bin", "ramtext.bin", "c1text.bin"):
         (OUT / sect).unlink(missing_ok=True)
@@ -334,6 +343,9 @@ def build_app(stub):
                                ("common/bin/objdump", "-d", "-j", ".ram_text", elf),
                                ("common/bin/objdump", "-h", elf))
     (OUT / f"{UNIT}.dis").write_text(dis)
+    (OUT / f"{UNIT}.ram.dis").write_text(rt)
+    (OUT / f"{UNIT}.symbols").write_text(syms)
+    (OUT / f"{UNIT}.sections").write_text(hdr)
 
     def symv(name):
         return int(re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M).group(1), 16)
@@ -370,7 +382,8 @@ def size_line(hdr):
     if ".pool" in sz:
         s += f", POOL {sz['.pool']} B of {POOL_LEN} ({100 * sz['.pool'] / POOL_LEN:.1f}%)"
     if ".noinit" in sz:
-        s += f", NOINIT {sz['.noinit']} B of {NOINIT_LEN} ({100 * sz['.noinit'] / NOINIT_LEN:.1f}%)"
+        noinit = sz['.noinit'] + sz.get('.ble_bss', 0)
+        s += f", NOINIT region {noinit} B of {NOINIT_LEN} ({100 * noinit / NOINIT_LEN:.1f}%, includes zeroed BLE state)"
     return s
 
 
@@ -386,6 +399,18 @@ def check(img, syms, dis, rt):
         errors.append(f".ram_text contains calls: {rt_calls[:3]}")
     else:
         notes.append(f".ram_text: {len([ln for ln in rt.splitlines() if LINE.match(ln)])} insns, no calls")
+    # The diagnostic emitter runs while NOR operations suspend XIP. Inlining
+    # alone is not sufficient: the target compiler can lower conditionals to
+    # a flash lookup table. Check the final binary, not the C spelling.
+    emitter = re.search(r"^([0-9a-f]+) .*\.ram_text\s+([0-9a-f]+) cf_diag_event$", syms, re.M)
+    if emitter:
+        start, size = (int(x, 16) for x in emitter.groups())
+        for ln in rt.splitlines():
+            mm = LINE.match(ln)
+            if mm and start <= int(mm.group(1), 16) < start + size:
+                for value in re.findall(r"= (-?\d+) <", mm.group(3)):
+                    if 0x02000000 <= (int(value) & 0xFFFFFFFF) < 0x02100000:
+                        errors.append(f"cf_diag_event references XIP: {ln.strip()}")
     for ln in dis.splitlines():     # nothing may call or load an address in the chip ROM
         mm = LINE.match(ln)
         if not mm:
@@ -408,6 +433,14 @@ def check(img, syms, dis, rt):
         errors.append("RAM region overflow")
     if 0x54000 - pool < 8192:                     # keep >= 8 KiB of the pool spare
         errors.append(f"pool headroom {0x54000 - pool} B < 8192 B")
+    ble_start, ble_end = sym("_ble_bss_start"), sym("_ble_bss_end")
+    if ble_end > ble_start:
+        if not (0x01C7C020 <= ble_start < ble_end <= 0x01C7FD50 and ble_start % 4 == 0):
+            errors.append("BLE state exceeds available SRAM or overlaps protected boot records")
+        notes.append(f"zeroed BLE state {ble_start:#x}..{ble_end:#x}, below protected boot records")
+        burst = sym("fm1_rf_burst_run")
+        if not (sym("_rt_start") <= burst < sym("_c1_start")):
+            errors.append("BLE crystal ramp is not in .ram_text")
     return errors, notes
 
 
@@ -458,7 +491,7 @@ def mmio_check():
 
 
 def main():
-    global VERSION, BOARD, PRODUCT
+    global VERSION, BOARD, PRODUCT, APP_SLOT, XIP_LEN
     ap = argparse.ArgumentParser()
     ap.add_argument("--release", metavar="X.Y", help=f"release build: identity {PRODUCT}, version string CoralFlower X.Y")
     ap.add_argument("--board", choices=sorted(BOARD_DEFS), default=None,
@@ -466,7 +499,13 @@ def main():
     ap.add_argument("--model", choices=sorted(MODELS), default=None,
                     help="smk37: the model name, pro (default), elite or mke (default: $MODEL, else pro)")
     ap.add_argument("--sdk", type=Path, help="JieLi AC79 SDK checkout (default: $AC79_SDK)")
+    ap.add_argument("--gen-only", action="store_true",
+                    help="only the generated headers, into build/gen (no toolchain, no SDK)")
     a = ap.parse_args()
+    if a.gen_only:
+        generate()
+        print(f"generated {GEN}: {', '.join(sorted(p.name for p in GEN.glob('*.h')))}")
+        return 0
     BOARD = (a.board or os.environ.get("BOARD") or "fm1").lower().replace("-", "")
     if BOARD not in BOARD_DEFS:
         raise SystemExit(f"BOARD={BOARD}: use fm1 or smk37")
@@ -474,6 +513,8 @@ def main():
     if model not in MODELS or (model != "pro" and BOARD != "smk37"):
         raise SystemExit(f"MODEL={model}: pro, elite or mke, with BOARD=smk37")
     fm1pkg_make.set_board(BOARD)
+    APP_SLOT = fm1pkg_make.APP_SLOT
+    XIP_LEN = fm1pkg_make.BODY_MAX
     if BOARD != "fm1":              # the board's identity, as constant as the FM-1's (SMK-37 Pro_930)
         PRODUCT = MODELS[model] + PRODUCT[PRODUCT.index("_"):]
     stem = BOARD_STEM[BOARD]
@@ -488,6 +529,7 @@ def main():
             raise SystemExit(f"--release {a.release}: use X.Y, X.Y.Z or X.Y-suffix")
         VERSION = "CoralFlower " + a.release.lower()     # e.g. CoralFlower 0.1, CoralFlower 0.1-rc1 (the INFO text)
         name = f"{stem}-{a.release}.fwsc"
+    diagnostic_define(VERSION)       # reject accidental stable tracing before SDK/toolchain work
     fm1pkg_make.SDK = a.sdk
     for rel, sha in SDK_SHA256.items():          # fail early without the SDK
         if hashlib.sha256(fm1pkg_make.sdk_file(rel)).hexdigest() != sha:

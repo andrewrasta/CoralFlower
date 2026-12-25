@@ -25,11 +25,14 @@ _Static_assert(sizeof(cv_px) >= FB_W * FB_H, "cf_fb: the framebuffer lives in gf
 
 static uint16_t fb_lut[FB_PAL];                  /* index -> RGB565, byte-swapped as the panel takes it */
 static uint32_t fb_hash[FB_TX * FB_TY];
-static uint16_t fb_dma[2][FB_W * FB_TS] __attribute__((section(".pool")));
+#define FB_RUN 8                                  /* tiles a blit sends at most: a full row goes as 8 + 7 (0.7.2-rc41:
+                                                   * half the buffers, 7 KB of the pool for Bluetooth's) */
+static uint16_t fb_dma[2][FB_RUN * FB_TS * FB_TS] __attribute__((section(".pool")));
 static uint8_t fb_full = 1;                       /* resend every tile at the next present */
 static uint32_t fb_tiles_sent;                    /* diagnostics: tiles sent since power-on */
 static int16_t fb_cx0, fb_cy0, fb_cx1 = FB_W, fb_cy1 = FB_H;   /* the clip rectangle */
 
+#include "cf_render_diag.h"
 #ifndef CF_PUMP
 #define CF_PUMP() ((void)0)                       /* the keys read between tile rows (cf_ui.c) */
 #endif
@@ -277,10 +280,20 @@ static uint32_t fb_tile_hash(int tx, int ty)
 static void cf_present(void)
 {
     int tx, ty, which = 0;
+    CFR_COMPOSE_END();
     for (ty = 0; ty < FB_TY; ty++) {
         uint16_t dirty = 0;
+#if CF_EVENT_DIAG
+        uint16_t changed = 0;
+#endif
         for (tx = 0; tx < FB_TX; tx++) {
             uint32_t h = fb_tile_hash(tx, ty);
+#if CF_EVENT_DIAG
+            /* Strictly inside HOME's flora: rows16..143. No keycap/popup
+             * refresh counted as animation, and no second pixel-hash pass. */
+            if (ty >= 1 && ty < 9 && h != fb_hash[ty * FB_TX + tx])
+                changed |= (uint16_t)(1u << tx);
+#endif
             if (fb_full || h != fb_hash[ty * FB_TX + tx]) {
                 fb_hash[ty * FB_TX + tx] = h;
                 dirty |= (uint16_t)(1u << tx);
@@ -295,7 +308,7 @@ static void cf_present(void)
                 continue;
             }
             t0 = tx;
-            while (tx < FB_TX && ((dirty >> tx) & 1u))
+            while (tx < FB_TX && ((dirty >> tx) & 1u) && tx - t0 < FB_RUN)
                 tx++;
             t1 = tx;
             x0 = t0 * FB_TS;
@@ -308,10 +321,14 @@ static void cf_present(void)
                     *d++ = fb_lut[s[i] & (FB_PAL - 1)];
             }
             lcd_blit((uint32_t)x0, (uint32_t)(ty * FB_TS), (uint32_t)w, FB_TS, fb_dma[which ^ 1]);
+#if CF_EVENT_DIAG
+            if (changed & (((1u << (t1 - t0)) - 1u) << t0)) CFR_SUBMITTED();
+#endif
             fb_tiles_sent += (uint32_t)(t1 - t0);
         }
         if (dirty)
             CF_PUMP();
     }
     fb_full = 0;
+    CFR_FRAME_END();
 }
