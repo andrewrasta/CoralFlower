@@ -139,6 +139,7 @@ static void cf_boot_note(void);            /* (cf_fx.c) */
 #include "fm1_guard.h"
 #if BOARD_SMK37
 #include "smk_input.h"
+#include "smk_uart_tx.h"
 #else
 #include "fm1_input.h"
 #endif
@@ -185,6 +186,9 @@ static void cf_fx_chain(int32_t *l, int32_t *r, uint32_t n);
 #endif
 #include "cf_usb_host.h"
 #define UH_ABORT() cf_usb_host_abort()
+#if BOARD_SMK37
+#include "smk_midi_out.h"
+#endif
 #include "usb.c"
 #if FELUCCA_UART
 #include "midi_uart.c"

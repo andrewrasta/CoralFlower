@@ -172,6 +172,9 @@ static void midi_out_event(uint32_t pkt)            /* from the audio ISR */
 #if CF_BLE
     cf_ble_emit(pkt);                             /* independent of the USB cable and its port role */
 #endif
+#if BOARD_SMK37 && !defined(FELUCCA_LOADER)
+    smo_put(pkt);
+#endif
     if (usb.config && mo_w - mo_r < MQ) {
         midi_out_q[mo_w % MQ] = pkt;
         RING_PUBLISH();
