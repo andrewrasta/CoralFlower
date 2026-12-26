@@ -21,7 +21,11 @@
 #define FELUCCA_OTA_DRYRUN 0
 #endif
 #ifndef FELUCCA_CDC
+#if BOARD_SMK37
+#define FELUCCA_CDC 0
+#else
 #define FELUCCA_CDC 1
+#endif
 #endif
 #ifndef FELUCCA_UAC
 #define FELUCCA_UAC 1            /* final stereo output to the computer, UAC1 capture; MIDI stays available */
@@ -29,7 +33,11 @@
 #define UA_CAP_CHANNELS 2u
 #define FX_UA_STAGE 0            /* capture the final mix in audio.c, not ChoralRoot's dry part stems */
 #ifndef FELUCCA_UART
+#if BOARD_SMK37
+#define FELUCCA_UART 0
+#else
 #define FELUCCA_UART 1
+#endif
 #endif
 #define FELUCCA_SLICE 0
 #define FELUCCA_SLICER 0

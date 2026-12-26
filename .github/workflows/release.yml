@@ -9,22 +9,7 @@
 name: release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to build, e.g. 0.1-rc1 (X.Y, X.Y.Z or X.Y-suffix). Builds an artifact; no release."
-        required: true
-        type: string
-      event_diagnostics:
-        description: "Enable temporary RAM event tracing (explicit -rcN test build only)."
-        type: boolean
-        default: false
-      provenance_preview:
-        description: "Also verify the production build through Firmware Hub's workflow. Use a branch; no release."
-        type: boolean
-        default: false
 
 permissions:
   contents: read
